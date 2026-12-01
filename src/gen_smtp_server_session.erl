@@ -87,7 +87,10 @@
     tls = false :: boolean(),
     callbackstate :: any(),
     protocol = smtp :: 'smtp' | 'lmtp',
-    options = [] :: [tuple()]
+    options = [] :: [tuple()],
+    % Set by a successful AUTH, for the rest of the session. The envelope
+    % cannot hold this: it is replaced after every transaction.
+    authenticated = false :: boolean()
 }).
 
 -type tls_opt() :: ssl:tls_server_option().
@@ -521,6 +524,20 @@ handle_request({<<"AUTH">> = C, _Args}, #state{envelope = undefined, protocol = 
     send(State, ["503 Error: send ", lhlo_if_lmtp(Protocol, "EHLO"), " first\r\n"]),
     State1 = handle_error(out_of_order, C, State),
     {ok, State1};
+%% RFC 4954 §4: after a successful AUTH, a further AUTH MUST be rejected
+%% with 503. So must an AUTH during a mail transaction.
+handle_request(
+    {<<"AUTH">> = C, _Args},
+    #state{authenticated = Authenticated, envelope = #envelope{from = From}} = State
+) when Authenticated; From =/= undefined ->
+    Reason =
+        case Authenticated of
+            true -> "already authenticated";
+            false -> "AUTH not permitted during a mail transaction"
+        end,
+    send(State, ["503 5.5.1 Error: ", Reason, "\r\n"]),
+    State1 = handle_error(out_of_order, C, State),
+    {ok, State1};
 handle_request(
     {<<"AUTH">>, Args},
     #state{extensions = Extensions, envelope = Envelope, options = Options} = State
@@ -902,6 +919,9 @@ handle_request(
                         waitingauth = false,
                         readmessage = false,
                         tls = true,
+                        % RFC 3207 §4.2: the server MUST discard what it
+                        % learned from the client before the handshake.
+                        authenticated = false,
                         callbackstate = Module:handle_STARTTLS(OldCallbackState)
                     }};
                 {error, Reason} ->
@@ -1128,7 +1148,8 @@ try_auth(
                     send(State, "235 Authentication successful.\r\n"),
                     {ok, NewState#state{
                         callbackstate = CallbackState,
-                        envelope = Envelope#envelope{auth = {Username, Credential}}
+                        envelope = Envelope#envelope{auth = {Username, Credential}},
+                        authenticated = true
                     }};
                 _Other ->
                     send(State, "535 Authentication failed.\r\n"),
