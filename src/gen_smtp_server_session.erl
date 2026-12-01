@@ -349,7 +349,7 @@ handle_info({SocketType, Socket, Packet}, #state{socket = Socket} = State) when
         $\s
     ),
     ?LOG_DEBUG("Got SASL request ~p", [Request], ?LOGGER_META),
-    {ok, NewState} = handle_sasl(base64:decode(Request), State),
+    {ok, NewState} = sasl_response(Request, State),
     setopts(NewState, [{active, once}]),
     {noreply, NewState, ?TIMEOUT};
 handle_info({Kind, _Socket}, State) when
@@ -575,16 +575,12 @@ handle_request(
                                 envelope = Envelope#envelope{auth = {<<>>, <<>>}}
                             }};
                         <<"PLAIN">> when Parameters =/= false ->
-                            % TODO - duplicated below in handle_request waitingauth PLAIN
-                            case binstr:split(base64:decode(Parameters), <<0>>) of
-                                [_Identity, Username, Password] ->
-                                    try_auth('plain', Username, Password, State);
-                                [Username, Password] ->
-                                    try_auth('plain', Username, Password, State);
-                                _ ->
-                                    % TODO error
-                                    {ok, State}
-                            end;
+                            % The initial response is handled like a
+                            % response to "334".
+                            sasl_response(Parameters, State#state{
+                                waitingauth = 'plain',
+                                envelope = Envelope#envelope{auth = {<<>>, <<>>}}
+                            });
                         <<"PLAIN">> ->
                             send(State, "334\r\n"),
                             {ok, State#state{
@@ -966,8 +962,7 @@ handle_sasl(
         [Username, Digest] ->
             try_auth('cram-md5', Username, {Digest, AuthData}, State#state{authdata = undefined});
         _ ->
-            % TODO error
-            {ok, State#state{waitingauth = false, authdata = undefined}}
+            reject_sasl("501 5.5.2 Malformed authentication response", State)
     end;
 % the client sends a \0username\0password response to auth-plain
 handle_sasl(
@@ -979,8 +974,7 @@ handle_sasl(
         [Username, Password] ->
             try_auth('plain', Username, Password, State);
         _ ->
-            % TODO error
-            {ok, State#state{waitingauth = false}}
+            reject_sasl("501 5.5.2 Malformed authentication response", State)
     end;
 % the client sends a username response to auth-login
 handle_sasl(
@@ -997,6 +991,30 @@ handle_sasl(
     Password, #state{waitingauth = 'login', envelope = #envelope{auth = {Username, <<>>}}} = State
 ) ->
     try_auth('login', Username, Password, State).
+
+%% RFC 4954 §4: a client's base64 SASL response, sent on the AUTH line (an
+%% initial response) or after a "334" challenge. "*" cancels the exchange,
+%% and a response that is not base64 is rejected; both get 501. "=" is an
+%% empty initial response.
+sasl_response(<<"*">>, State) ->
+    reject_sasl("501 5.0.0 Authentication cancelled", State);
+sasl_response(<<"=">>, State) ->
+    handle_sasl(<<>>, State);
+sasl_response(Base64, State) ->
+    try base64:decode(Base64) of
+        Response -> handle_sasl(Response, State)
+    catch
+        error:_ -> reject_sasl("501 5.5.2 Cannot decode response", State)
+    end.
+
+%% Ends a SASL exchange with Reply, without authenticating.
+reject_sasl(Reply, #state{envelope = Envelope} = State) ->
+    send(State, [Reply, "\r\n"]),
+    {ok, State#state{
+        waitingauth = false,
+        authdata = undefined,
+        envelope = Envelope#envelope{auth = {<<>>, <<>>}}
+    }}.
 
 -spec handle_error(error_class(), any(), #state{}) -> #state{}.
 handle_error(Kind, Details, #state{module = Module, callbackstate = OldCallbackState} = State) ->
