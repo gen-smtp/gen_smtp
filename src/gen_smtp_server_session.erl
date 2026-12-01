@@ -44,6 +44,9 @@
 ]).
 % 3 minutes
 -define(TIMEOUT, 180000).
+% The line that ends message data (RFC 5321 §4.1.1.4), with the
+% CRLF that ends the line before it.
+-define(DATA_END, <<"\r\n.\r\n">>).
 
 %% External API
 -export([start_link/3, start_link/4]).
@@ -259,16 +262,18 @@ handle_cast(_Msg, State) ->
 %% @hidden
 -spec handle_info(Message :: any(), State :: #state{}) ->
     {'noreply', #state{}} | {'stop', any(), #state{}}.
-handle_info({receive_data, {error, size_exceeded}}, #state{readmessage = true} = State) ->
+%% The reader reports these rejections only once it has read and discarded
+%% the rest of the message (see discard_data/6), with the bytes that followed
+%% the end-of-data line. The reply is sent at the end of the message, and no
+%% part of the message is read as a command.
+handle_info({receive_data, {error, size_exceeded}, Rest}, #state{readmessage = true} = State) ->
     send(State, "552 Message too large\r\n"),
-    setopts(State, [{active, once}]),
     State1 = handle_error(data_rejected, size_exceeded, State),
-    {noreply, State1#state{readmessage = false, envelope = #envelope{}}, ?TIMEOUT};
-handle_info({receive_data, {error, bare_newline}}, #state{readmessage = true} = State) ->
+    end_data(Rest, State1);
+handle_info({receive_data, {error, bare_newline}, Rest}, #state{readmessage = true} = State) ->
     send(State, "451 Bare newline detected\r\n"),
-    setopts(State, [{active, once}]),
     State1 = handle_error(data_rejected, bare_neline, State),
-    {noreply, State1#state{readmessage = false, envelope = #envelope{}}, ?TIMEOUT};
+    end_data(Rest, State1);
 handle_info({receive_data, {error, Other}}, #state{readmessage = true} = State) ->
     State1 = handle_error(data_receive_error, Other, State),
     {stop, {error_receiving_data, Other}, State1};
@@ -1188,11 +1193,11 @@ try_auth(
 %binary_to_list(base64:encode(lists:flatten(A ++ B))).
 
 %% @doc a tight loop to receive the message body
-receive_data(_Acc, _Transport, _Socket, _, Size, MaxSize, Session, _Options) when
+receive_data(Acc, Transport, Socket, _, Size, MaxSize, Session, _Options) when
     MaxSize =/= 'infinity', Size > MaxSize
 ->
     ?LOG_INFO("SMTP message body size ~B exceeded maximum allowed ~B", [Size, MaxSize], ?LOGGER_META),
-    Session ! {receive_data, {error, size_exceeded}};
+    discard_data(data_tail(Acc), <<>>, Transport, Socket, Session, size_exceeded);
 receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) ->
     case Transport:recv(Socket, RecvSize, 1000) of
         {ok, Packet} when Acc =:= [] ->
@@ -1202,7 +1207,7 @@ receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) 
                 )
             of
                 error ->
-                    Session ! {receive_data, {error, bare_newline}};
+                    discard_data(<<>>, Packet, Transport, Socket, Session, bare_newline);
                 FixedPacket ->
                     case binstr:strpos(FixedPacket, <<"\r\n.\r\n">>) of
                         0 ->
@@ -1253,7 +1258,7 @@ receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) 
                 )
             of
                 error ->
-                    Session ! {receive_data, {error, bare_newline}};
+                    discard_data(data_tail(Acc), Packet, Transport, Socket, Session, bare_newline);
                 FixedPacket ->
                     case binstr:strpos(FixedPacket, <<"\r\n.\r\n">>) of
                         0 ->
@@ -1338,6 +1343,41 @@ receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) 
             ?LOG_WARNING("SMTP receive error: ~p", [Reason], ?LOGGER_META),
             Session ! {receive_data, {error, Reason}}
     end.
+
+%% After a rejection (bare newline, size), reads and discards the rest of the
+%% message up to the end-of-data line, then reports the rejection with the
+%% bytes that followed that line. Prev is the end of the data before Packet,
+%% so that an end-of-data line split across two reads is found.
+discard_data(Prev, Packet, Transport, Socket, Session, Reason) ->
+    Bin = <<Prev/binary, Packet/binary>>,
+    case binary:match(Bin, ?DATA_END) of
+        {Pos, Len} ->
+            Rest = binary:part(Bin, Pos + Len, byte_size(Bin) - Pos - Len),
+            Session ! {receive_data, {error, Reason}, Rest};
+        nomatch ->
+            Next =
+                case Transport:recv(Socket, 0, 1000) of
+                    % the session's inactivity timeout ends a client that stalls
+                    {error, timeout} -> {ok, <<>>};
+                    Received -> Received
+                end,
+            case Next of
+                {ok, More} ->
+                    discard_data(last_bytes(Bin), More, Transport, Socket, Session, Reason);
+                {error, Error} ->
+                    ?LOG_WARNING("SMTP receive error: ~p", [Error], ?LOGGER_META),
+                    Session ! {receive_data, {error, Error}}
+            end
+    end.
+
+data_tail([]) -> <<>>;
+data_tail([Last | _]) -> last_bytes(Last).
+
+%% The end of Bin that can hold the start of an end-of-data line split
+%% across two reads.
+last_bytes(Bin) ->
+    Keep = min(byte_size(Bin), byte_size(?DATA_END) - 1),
+    binary:part(Bin, byte_size(Bin) - Keep, Keep).
 
 check_for_bare_crlf(Bin, Offset) ->
     case
@@ -1426,6 +1466,16 @@ setopts(#state{transport = Transport, socket = Sock} = St, Opts) ->
             St1 = handle_error(setopts_error, Err, St),
             throw({stop, {setopts_error, Err}, St1})
     end.
+
+%% A rejected message has been read to its end. Ends the transaction and
+%% goes on with the bytes that followed the end-of-data line, in line mode.
+end_data(Rest, #state{transport = Transport, socket = Socket} = State) ->
+    case Rest of
+        <<>> -> ok;
+        _ -> self() ! {Transport:name(), Socket, Rest}
+    end,
+    setopts(State, [{packet, line}, {active, once}]),
+    {noreply, State#state{readmessage = false, envelope = #envelope{}}, ?TIMEOUT}.
 
 hostname(Opts) ->
     proplists:get_value(hostname, Opts, smtp_util:guess_FQDN()).
