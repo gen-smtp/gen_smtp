@@ -59,7 +59,8 @@
     handle_cast/2,
     handle_info/2,
     terminate/2,
-    code_change/3
+    code_change/3,
+    format_status/1
 ]).
 -export_type([options/0, error_class/0, protocol_message/0]).
 
@@ -314,46 +315,16 @@ handle_info({SocketType, Socket, Packet}, #state{socket = Socket, partial = Part
     (SocketType =:= tcp orelse SocketType =:= ssl), Partial =/= <<>>
 ->
     handle_info({SocketType, Socket, <<Partial/binary, Packet/binary>>}, State#state{partial = <<>>});
-handle_info(
-    {SocketType, Socket, Packet},
-    #state{socket = Socket, transport = Transport, waitingauth = false} = State
-) when
+%% A line from the client. One that carries credentials (an AUTH command or a
+%% SASL response) is handled so that a crash, in this module or in the
+%% callback module, cannot write them to the log: see guard_credentials/2.
+handle_info({SocketType, Socket, Packet} = Info, #state{socket = Socket} = State) when
     SocketType =:= tcp; SocketType =:= ssl
 ->
-    case handle_request(parse_request(Packet), State) of
-        {ok,
-            #state{options = Options, readmessage = true, maxsize = MaxSize, pending = Pending} =
-                NewState} ->
-            Session = self(),
-            Size = 0,
-            setopts(NewState, [{packet, raw}]),
-            %% TODO: change to receive asynchronously in the same process
-            %% Bytes already received after the DATA line are the start of
-            %% the message, ahead of what is still on the socket.
-            spawn_opt(
-                fun() ->
-                    receive_data_start(Pending, Transport, Socket, Size, MaxSize, Session, Options)
-                end,
-                [link, {fullsweep_after, 0}]
-            ),
-            {noreply, NewState#state{pending = <<>>}, ?TIMEOUT};
-        {ok, NewState} ->
-            {noreply, next_command(NewState), ?TIMEOUT};
-        {stop, Reason, NewState} ->
-            {stop, Reason, NewState}
+    case carries_credentials(Packet, State) of
+        true -> guard_credentials(fun() -> handle_packet(Info, State) end, State);
+        false -> handle_packet(Info, State)
     end;
-handle_info({SocketType, Socket, Packet}, #state{socket = Socket} = State) when
-    SocketType =:= tcp; SocketType =:= ssl
-->
-    %% We are in SASL state RFC-4954
-    Request = binstr:strip(
-        binstr:strip(binstr:strip(binstr:strip(Packet, right, $\n), right, $\r), right, $\s),
-        left,
-        $\s
-    ),
-    ?LOG_DEBUG("Got SASL request ~p", [Request], ?LOGGER_META),
-    {ok, NewState} = sasl_response(Request, State),
-    {noreply, next_command(NewState), ?TIMEOUT};
 handle_info({Kind, _Socket}, State) when
     Kind == tcp_closed;
     Kind == ssl_closed
@@ -387,6 +358,49 @@ handle_info(Info, #state{module = Module, callbackstate = OldCallbackState} = St
             {noreply, State, ?TIMEOUT}
     end.
 
+%% A line from the client.
+handle_packet(
+    {SocketType, Socket, Packet},
+    #state{socket = Socket, transport = Transport, waitingauth = false} = State
+) when
+    SocketType =:= tcp; SocketType =:= ssl
+->
+    case handle_request(parse_request(Packet), State) of
+        {ok,
+            #state{options = Options, readmessage = true, maxsize = MaxSize, pending = Pending} =
+                NewState} ->
+            Session = self(),
+            Size = 0,
+            setopts(NewState, [{packet, raw}]),
+            %% TODO: change to receive asynchronously in the same process
+            %% Bytes already received after the DATA line are the start of
+            %% the message, ahead of what is still on the socket.
+            spawn_opt(
+                fun() ->
+                    receive_data_start(Pending, Transport, Socket, Size, MaxSize, Session, Options)
+                end,
+                [link, {fullsweep_after, 0}]
+            ),
+            {noreply, NewState#state{pending = <<>>}, ?TIMEOUT};
+        {ok, NewState} ->
+            {noreply, next_command(NewState), ?TIMEOUT};
+        {stop, Reason, NewState} ->
+            {stop, Reason, NewState}
+    end;
+handle_packet({SocketType, Socket, Packet}, #state{socket = Socket} = State) when
+    SocketType =:= tcp; SocketType =:= ssl
+->
+    %% We are in SASL state RFC-4954
+    Request = binstr:strip(
+        binstr:strip(binstr:strip(binstr:strip(Packet, right, $\n), right, $\r), right, $\s),
+        left,
+        $\s
+    ),
+    %% The response itself is not logged: it holds credentials.
+    ?LOG_DEBUG("Got SASL response", ?LOGGER_META),
+    {ok, NewState} = sasl_response(Request, State),
+    {noreply, next_command(NewState), ?TIMEOUT}.
+
 %% @hidden
 -spec terminate(Reason :: any(), State :: #state{}) -> 'ok'.
 terminate(Reason, #state{
@@ -397,6 +411,25 @@ terminate(Reason, #state{
 }) ->
     ok = Transport:close(Socket),
     Module:terminate(Reason, CallbackState).
+
+%% @hidden
+%% A crash report prints the last message the session received and its
+%% state. A line that carries credentials is left out of the message, and
+%% the client bytes not yet handled (pipelined, which can be SASL responses)
+%% are left out of the state.
+format_status(#{state := #state{socket = Socket, partial = Partial} = State} = Status) ->
+    Reported = Status#{state := State#state{pending = <<>>, partial = <<>>}},
+    case Status of
+        #{message := {SocketType, Socket, Packet}} when SocketType =:= tcp; SocketType =:= ssl ->
+            case carries_credentials(<<Partial/binary, Packet/binary>>, State) of
+                true -> Reported#{message := {SocketType, Socket, redacted}};
+                false -> Reported
+            end;
+        _ ->
+            Reported
+    end;
+format_status(Status) ->
+    Status.
 
 %% @hidden
 -spec code_change(OldVsn :: any(), State :: #state{}, Extra :: any()) -> {'ok', #state{}}.
@@ -423,12 +456,16 @@ parse_request(Packet) ->
     ),
     case binstr:strchr(Request, $\s) of
         0 ->
-            ?LOG_DEBUG("got a ~s request", [Request], ?LOGGER_META),
+            ?LOG_DEBUG("got a ~s request", [loggable_verb(Request)], ?LOGGER_META),
             {binstr:to_upper(Request), <<>>};
         Index ->
             Verb = binstr:substr(Request, 1, Index - 1),
             Parameters = binstr:strip(binstr:substr(Request, Index + 1), left, $\s),
-            ?LOG_DEBUG("got a ~s request with parameters ~s", [Verb, Parameters], ?LOGGER_META),
+            ?LOG_DEBUG(
+                "got a ~s request with parameters ~s",
+                [loggable_verb(Verb), loggable_parameters(Verb, Parameters)],
+                ?LOGGER_META
+            ),
             {binstr:to_upper(Verb), Parameters}
     end.
 
@@ -1171,11 +1208,9 @@ try_auth(
             case Module:handle_AUTH(AuthType, Username, Credential, OldCallbackState) of
                 {ok, CallbackState} ->
                     send(State, "235 Authentication successful.\r\n"),
-                    {ok, NewState#state{
-                        callbackstate = CallbackState,
-                        envelope = Envelope#envelope{auth = {Username, Credential}},
-                        authenticated = true
-                    }};
+                    %% The credentials are not kept: nothing reads them
+                    %% after this, and the state is printed in a crash report.
+                    {ok, NewState#state{callbackstate = CallbackState, authenticated = true}};
                 _Other ->
                     send(State, "535 Authentication failed.\r\n"),
                     {ok, NewState}
@@ -1446,6 +1481,79 @@ end_data(Rest, State) ->
     setopts(State, [{packet, line}]),
     State1 = State#state{readmessage = false, envelope = #envelope{}, pending = Rest},
     {noreply, next_command(State1), ?TIMEOUT}.
+
+%% Whether a line from the client carries credentials: a SASL response, or
+%% an AUTH command, whose parameters can hold an initial response.
+carries_credentials(_Packet, #state{waitingauth = Waiting}) when Waiting =/= false ->
+    true;
+carries_credentials(Packet, _State) ->
+    case binstr:strip(Packet, left, $\s) of
+        <<Verb:4/binary, _/binary>> -> binstr:to_upper(Verb) =:= <<"AUTH">>;
+        _ -> false
+    end.
+
+%% Runs Fun, which handles a line that carries credentials. If it crashes,
+%% its exit reason can hold them (in an exception message, an exit reason, or
+%% the arguments of a call in the stack), and both the crash report and
+%% ranch's error report print the exit reason. The session instead stops with
+%% the class and type of the exception, and the stack with the arity of each
+%% call in place of its arguments. This module's own throws, {stop, Reason,
+%% #state{}} (see send/2 and setopts/2), are gen_server returns and pass
+%% through. Any other throw, such as a callback's, is handled like an error:
+%% gen_server would stop with it as a bad return value.
+guard_credentials(Fun, State) ->
+    try
+        Fun()
+    catch
+        throw:{stop, _Reason, #state{}} = Return ->
+            Return;
+        Class:Reason:Stack ->
+            {stop, {{Class, error_type(Reason)}, lists:map(fun without_args/1, Stack)}, State}
+    end.
+
+error_type(#{'__exception__' := true, '__struct__' := Exception}) -> Exception;
+error_type(Reason) when is_atom(Reason) -> Reason;
+error_type(Reason) when is_tuple(Reason), is_atom(element(1, Reason)) -> element(1, Reason);
+error_type(_Reason) -> redacted.
+
+without_args({Module, Function, Args, Location}) when is_list(Args) ->
+    {Module, Function, length(Args), Location};
+without_args(Frame) ->
+    Frame.
+
+%% A line that is not an SMTP command is not logged: it can be a SASL
+%% response sent without waiting for its 334, after the AUTH was rejected.
+loggable_verb(Verb) ->
+    case
+        lists:member(binstr:to_upper(Verb), [
+            <<"HELO">>,
+            <<"EHLO">>,
+            <<"LHLO">>,
+            <<"AUTH">>,
+            <<"STARTTLS">>,
+            <<"MAIL">>,
+            <<"RCPT">>,
+            <<"DATA">>,
+            <<"BDAT">>,
+            <<"RSET">>,
+            <<"VRFY">>,
+            <<"EXPN">>,
+            <<"HELP">>,
+            <<"NOOP">>,
+            <<"QUIT">>,
+            <<"ETRN">>
+        ])
+    of
+        true -> Verb;
+        false -> <<"non-SMTP">>
+    end.
+
+%% AUTH parameters are logged without the initial response.
+loggable_parameters(Verb, Parameters) ->
+    case binstr:to_upper(Verb) of
+        <<"AUTH">> -> hd(binary:split(Parameters, <<" ">>));
+        _ -> Parameters
+    end.
 
 hostname(Opts) ->
     proplists:get_value(hostname, Opts, smtp_util:guess_FQDN()).
