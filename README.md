@@ -237,6 +237,14 @@ due to their similarities. Although not used, the implementation of `handle_HELO
 mandatory for the general `gen_smtp_server_session` behaviour (you can simply
 return a 500 error, e.g. `{error, "500 LMTP server, not SMTP"}`).
 
+The session advertises `PIPELINING` ([RFC 2920](https://tools.ietf.org/html/rfc2920)):
+commands a client sends together, including ones sent in the same packet as the
+`.` that ends a message, are each answered in order. `DATA` must be the last
+command of a group, so a compliant client waits for the `354` before it sends the
+message. If a client sends the message right behind a pipelined `DATA` anyway, the
+session reads it as the message (never as commands); some servers instead treat
+such early data as a spam signal (Postfix: `reject_unauth_pipelining`).
+
 ## Dependency on iconv
 
 gen_smtp relies on iconv for text encoding and decoding when parsing is activated.
