@@ -1244,7 +1244,7 @@ receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) 
                     % eventually we'll either get data or a different error, just keep retrying
                     receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
                 Index ->
-                    end_of_data(Packet, Index, Acc2, Session)
+                    end_of_data(Packet, Index, Acc2, Session, Options)
             end;
         {error, timeout} ->
             receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
@@ -1289,49 +1289,58 @@ last_bytes(Bin) ->
     binary:part(Bin, byte_size(Bin) - Keep, Keep).
 
 %% One received packet of the message, the first one included (no previous
-%% packet).
+%% packet). Acc holds the packets received before it, as received, latest
+%% first.
+%%
+%% Only <CRLF>.<CRLF>, as received, ends the message, whatever
+%% allow_bare_newlines says. With fix or strip, bare CRs and LFs are fixed or
+%% stripped once the whole message is read (see bare_newlines/2). Doing it
+%% first would let <LF>.<LF> (fix) or <CRLF><LF>.<CRLF> (strip) end the
+%% message, and the session would run what follows as commands: the
+%% receiving half of SMTP smuggling.
 got_data(Packet, Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) ->
-    Prev =
-        case Acc of
-            [] -> <<>>;
-            [Last | _] -> Last
+    Index = binstr:strpos(Packet, ?DATA_END),
+    %% The message data in Packet, with the CRLF that ends its last line.
+    Data =
+        case Index of
+            0 -> Packet;
+            _ -> binstr:substr(Packet, 1, Index + 1)
         end,
-    case
-        check_bare_crlf(
-            Packet, Prev, proplists:get_value(allow_bare_newlines, Options, false), 0
-        )
-    of
-        error ->
+    Reject =
+        proplists:get_value(allow_bare_newlines, Options, false) =:= false andalso
+            has_bare_newline(Data, prev_packet(Acc)),
+    case Reject of
+        true ->
             discard_data(data_tail(Acc), Packet, Transport, Socket, Session, bare_newline);
-        FixedPacket ->
-            case binstr:strpos(FixedPacket, ?DATA_END) of
-                0 ->
-                    ?LOG_DEBUG(
-                        "received ~B bytes; size is now ~p",
-                        [
-                            RecvSize, Size + size(Packet)
-                        ],
-                        ?LOGGER_META
-                    ),
-                    ?LOG_DEBUG("memory usage: ~p", [erlang:process_info(self(), memory)], ?LOGGER_META),
-                    receive_data(
-                        [FixedPacket | Acc],
-                        Transport,
-                        Socket,
-                        RecvSize,
-                        Size + byte_size(FixedPacket),
-                        MaxSize,
-                        Session,
-                        Options
-                    );
-                Index ->
-                    end_of_data(FixedPacket, Index, Acc, Session)
-            end
+        false when Index =:= 0 ->
+            ?LOG_DEBUG(
+                "received ~B bytes; size is now ~p",
+                [
+                    RecvSize, Size + size(Packet)
+                ],
+                ?LOGGER_META
+            ),
+            ?LOG_DEBUG("memory usage: ~p", [erlang:process_info(self(), memory)], ?LOGGER_META),
+            receive_data(
+                [Packet | Acc],
+                Transport,
+                Socket,
+                RecvSize,
+                Size + byte_size(Packet),
+                MaxSize,
+                Session,
+                Options
+            );
+        false ->
+            end_of_data(Packet, Index, Acc, Session, Options)
     end.
+
+prev_packet([]) -> <<>>;
+prev_packet([Last | _]) -> Last.
 
 %% The end-of-data line starts at Index in Packet; Acc holds the message data
 %% received before Packet, latest first.
-end_of_data(Packet, Index, Acc, Session) ->
+end_of_data(Packet, Index, Acc, Session, Options) ->
     String = binstr:substr(Packet, 1, Index - 1),
     Rest = binstr:substr(Packet, Index + byte_size(?DATA_END)),
     ?LOG_DEBUG(
@@ -1341,7 +1350,10 @@ end_of_data(Packet, Index, Acc, Session) ->
         ],
         ?LOGGER_META
     ),
-    Result = list_to_binary(lists:reverse([String | Acc])),
+    Result = bare_newlines(
+        proplists:get_value(allow_bare_newlines, Options, false),
+        list_to_binary(lists:reverse([String | Acc]))
+    ),
     ?LOG_DEBUG(
         "memory usage after flattening: ~p",
         [
@@ -1363,59 +1375,42 @@ check_for_bare_crlf(Bin, Offset) ->
         _ -> false
     end.
 
-fix_bare_crlf(Bin, Offset) ->
-    Options = [{offset, Offset}, {return, binary}, global],
+%% A message read to its end, with its bare CRs and LFs fixed (made CRLF) or
+%% stripped as allow_bare_newlines says.
+bare_newlines(fix, Data) -> fix_bare_crlf(Data);
+bare_newlines(strip, Data) -> strip_bare_crlf(Data);
+bare_newlines(_, Data) -> Data.
+
+fix_bare_crlf(Bin) ->
+    Options = [{return, binary}, global],
     re:replace(re:replace(Bin, "(?<!\r)\n", "\r\n", Options), "\r(?!\n)", "\r\n", Options).
 
-strip_bare_crlf(Bin, Offset) ->
-    Options = [{offset, Offset}, {return, binary}, global],
+strip_bare_crlf(Bin) ->
+    Options = [{return, binary}, global],
     re:replace(re:replace(Bin, "(?<!\r)\n", "", Options), "\r(?!\n)", "", Options).
 
-check_bare_crlf(Binary, _, ignore, _) ->
-    Binary;
-check_bare_crlf(<<$\n, _Rest/binary>> = Bin, Prev, Op, 0 = _Offset) when byte_size(Prev) > 0 ->
-    % check if last character of previous was a CR
-    Lastchar = binstr:substr(Prev, -1),
-    case Lastchar of
-        <<"\r">> ->
-            % okay, check again for the rest
-            check_bare_crlf(Bin, <<>>, Op, 1);
-        % not fixing or ignoring them
-        _ when Op == false ->
-            error;
-        _ ->
-            % no dice
-            check_bare_crlf(Bin, <<>>, Op, 0)
-    end;
-check_bare_crlf(Binary, _Prev, Op, Offset) ->
-    Last = binstr:substr(Binary, -1),
-    % is the last character a CR?
-    case Last of
-        <<"\r">> ->
-            % okay, the last character is a CR, we have to assume the next packet contains the corresponding LF
-            NewBin = binstr:substr(Binary, 1, byte_size(Binary) - 1),
-            case check_for_bare_crlf(NewBin, Offset) of
-                true when Op == fix ->
-                    list_to_binary([fix_bare_crlf(NewBin, Offset), "\r"]);
-                true when Op == strip ->
-                    list_to_binary([strip_bare_crlf(NewBin, Offset), "\r"]);
-                true ->
-                    error;
-                false ->
-                    Binary
-            end;
-        _ ->
-            case check_for_bare_crlf(Binary, Offset) of
-                true when Op == fix ->
-                    fix_bare_crlf(Binary, Offset);
-                true when Op == strip ->
-                    strip_bare_crlf(Binary, Offset);
-                true ->
-                    error;
-                false ->
-                    Binary
-            end
-    end.
+%% Whether Data, received after Prev, holds a bare CR or LF. An LF at the
+%% start of Data ends a CRLF when Prev ends with a CR, and a CR at the end of
+%% Data is taken to start a CRLF whose LF comes in the next read.
+has_bare_newline(<<>>, _Prev) ->
+    false;
+has_bare_newline(Data, Prev) ->
+    Offset =
+        case Data of
+            <<$\n, _/binary>> when byte_size(Prev) > 0 ->
+                case binary:last(Prev) of
+                    $\r -> 1;
+                    _ -> 0
+                end;
+            _ ->
+                0
+        end,
+    Checked =
+        case binary:last(Data) of
+            $\r -> binary:part(Data, 0, byte_size(Data) - 1);
+            _ -> Data
+        end,
+    check_for_bare_crlf(Checked, Offset).
 
 try_send(#state{transport = Transport, socket = Sock}, Data) ->
     Transport:send(Sock, Data),
@@ -3480,46 +3475,45 @@ verify_cert_hostname(BinCert, Host) ->
 
 stray_newline_test_() ->
     [
-        {"Error out by default", fun() ->
-            ?assertEqual(<<"foo">>, check_bare_crlf(<<"foo">>, <<>>, false, 0)),
-            ?assertEqual(error, check_bare_crlf(<<"foo\n">>, <<>>, false, 0)),
-            ?assertEqual(error, check_bare_crlf(<<"fo\ro\n">>, <<>>, false, 0)),
-            ?assertEqual(error, check_bare_crlf(<<"fo\ro\n\r">>, <<>>, false, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"foo\r\n">>, <<>>, false, 0)),
-            ?assertEqual(<<"foo\r">>, check_bare_crlf(<<"foo\r">>, <<>>, false, 0))
+        {"Bare newlines are found", fun() ->
+            ?assertNot(has_bare_newline(<<"foo">>, <<>>)),
+            ?assert(has_bare_newline(<<"foo\n">>, <<>>)),
+            ?assert(has_bare_newline(<<"fo\ro\n">>, <<>>)),
+            ?assert(has_bare_newline(<<"fo\ro\n\r">>, <<>>)),
+            ?assert(has_bare_newline(<<"foo\r\r\n">>, <<>>)),
+            ?assertNot(has_bare_newline(<<"foo\r\n">>, <<>>)),
+            ?assertNot(has_bare_newline(<<>>, <<"foo">>))
+        end},
+        {"A CR at the end can start a CRLF split across two reads", fun() ->
+            ?assertNot(has_bare_newline(<<"foo\r">>, <<>>)),
+            ?assertNot(has_bare_newline(<<"\r">>, <<>>))
+        end},
+        {"Leading bare LFs should check the previous packet", fun() ->
+            ?assertNot(has_bare_newline(<<"\nfoo\r\n">>, <<"bar\r">>)),
+            ?assertNot(has_bare_newline(<<"\n">>, <<"bar\r">>)),
+            ?assert(has_bare_newline(<<"\nfoo\r\n">>, <<"bar\r\n">>)),
+            ?assert(has_bare_newline(<<"\nfoo\r\n">>, <<>>))
         end},
         {"Fixing them should work", fun() ->
-            ?assertEqual(<<"foo">>, check_bare_crlf(<<"foo">>, <<>>, fix, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"foo\n">>, <<>>, fix, 0)),
-            ?assertEqual(<<"fo\r\no\r\n">>, check_bare_crlf(<<"fo\ro\n">>, <<>>, fix, 0)),
-            ?assertEqual(<<"fo\r\no\r\n\r">>, check_bare_crlf(<<"fo\ro\n\r">>, <<>>, fix, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"foo\r\n">>, <<>>, fix, 0))
+            ?assertEqual(<<"foo">>, bare_newlines(fix, <<"foo">>)),
+            ?assertEqual(<<"foo\r\n">>, bare_newlines(fix, <<"foo\n">>)),
+            ?assertEqual(<<"fo\r\no\r\n">>, bare_newlines(fix, <<"fo\ro\n">>)),
+            ?assertEqual(<<"fo\r\no\r\n\r\n">>, bare_newlines(fix, <<"fo\ro\n\r">>)),
+            ?assertEqual(<<"foo\r\n">>, bare_newlines(fix, <<"foo\r\n">>)),
+            ?assertEqual(<<"\r\nfoo\r\n">>, bare_newlines(fix, <<"\nfoo\r\n">>))
         end},
         {"Stripping them should work", fun() ->
-            ?assertEqual(<<"foo">>, check_bare_crlf(<<"foo">>, <<>>, strip, 0)),
-            ?assertEqual(<<"foo">>, check_bare_crlf(<<"fo\ro\n">>, <<>>, strip, 0)),
-            ?assertEqual(<<"foo\r">>, check_bare_crlf(<<"fo\ro\n\r">>, <<>>, strip, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"foo\r\n">>, <<>>, strip, 0))
+            ?assertEqual(<<"foo">>, bare_newlines(strip, <<"foo">>)),
+            ?assertEqual(<<"foo">>, bare_newlines(strip, <<"fo\ro\n">>)),
+            ?assertEqual(<<"foo">>, bare_newlines(strip, <<"fo\ro\n\r">>)),
+            ?assertEqual(<<"foo\r\n">>, bare_newlines(strip, <<"foo\r\n">>)),
+            ?assertEqual(<<"bar\r\nfoo\r\n">>, bare_newlines(strip, <<"bar\r\n\nfoo\r\n">>))
         end},
         {"Ignoring them should work", fun() ->
-            ?assertEqual(<<"foo">>, check_bare_crlf(<<"foo">>, <<>>, ignore, 0)),
-            ?assertEqual(<<"fo\ro\n">>, check_bare_crlf(<<"fo\ro\n">>, <<>>, ignore, 0)),
-            ?assertEqual(<<"fo\ro\n\r">>, check_bare_crlf(<<"fo\ro\n\r">>, <<>>, ignore, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"foo\r\n">>, <<>>, ignore, 0))
-        end},
-        {"Leading bare LFs should check the previous line", fun() ->
-            ?assertEqual(<<"\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r">>, false, 0)),
-            ?assertEqual(
-                <<"\r\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r\n">>, fix, 0)
-            ),
-            ?assertEqual(<<"\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r">>, fix, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r\n">>, strip, 0)),
-            ?assertEqual(<<"\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r">>, strip, 0)),
-            ?assertEqual(
-                <<"\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r\n">>, ignore, 0)
-            ),
-            ?assertEqual(error, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r\n">>, false, 0)),
-            ?assertEqual(<<"\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r">>, false, 0))
+            ?assertEqual(<<"foo">>, bare_newlines(ignore, <<"foo">>)),
+            ?assertEqual(<<"fo\ro\n">>, bare_newlines(ignore, <<"fo\ro\n">>)),
+            ?assertEqual(<<"fo\ro\n\r">>, bare_newlines(ignore, <<"fo\ro\n\r">>)),
+            ?assertEqual(<<"foo\r\n">>, bare_newlines(ignore, <<"foo\r\n">>))
         end}
     ].
 
