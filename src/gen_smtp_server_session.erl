@@ -72,8 +72,6 @@
     to = [] :: [binary()],
     data = <<>> :: binary(),
     expectedsize = 0 :: pos_integer() | 0,
-    % {"username", "password"}
-    auth = {<<>>, <<>>} :: {binary(), binary()},
     flags = [] :: [smtputf8 | '8bitmime' | '7bit']
 }).
 
@@ -86,6 +84,8 @@
     extensions = [] :: [{string(), string()}],
     maxsize = ?DEFAULT_MAXSIZE :: pos_integer() | 'infinity',
     waitingauth = false :: 'false' | 'plain' | 'login' | 'cram-md5',
+    % What a SASL exchange keeps between its steps: the CRAM-MD5 challenge,
+    % or the AUTH LOGIN username once it has been received.
     authdata :: 'undefined' | binary(),
     readmessage = false :: boolean(),
     tls = false :: boolean(),
@@ -579,7 +579,7 @@ handle_request(
     {ok, State1};
 handle_request(
     {<<"AUTH">>, Args},
-    #state{extensions = Extensions, envelope = Envelope, options = Options} = State
+    #state{extensions = Extensions, options = Options} = State
 ) ->
     case binstr:strchr(Args, $\s) of
         0 ->
@@ -606,26 +606,24 @@ handle_request(
                     {ok, State};
                 true ->
                     case binstr:to_upper(AuthType) of
+                        <<"LOGIN">> when Parameters =/= false ->
+                            % The initial response is the username, handled
+                            % like a response to "334 Username:".
+                            sasl_response(Parameters, State#state{
+                                waitingauth = 'login',
+                                authdata = undefined
+                            });
                         <<"LOGIN">> ->
                             % smtp_socket:send(Socket, "334 " ++ base64:encode_to_string("Username:")),
                             send(State, "334 VXNlcm5hbWU6\r\n"),
-                            {ok, State#state{
-                                waitingauth = 'login',
-                                envelope = Envelope#envelope{auth = {<<>>, <<>>}}
-                            }};
+                            {ok, State#state{waitingauth = 'login', authdata = undefined}};
                         <<"PLAIN">> when Parameters =/= false ->
                             % The initial response is handled like a
                             % response to "334".
-                            sasl_response(Parameters, State#state{
-                                waitingauth = 'plain',
-                                envelope = Envelope#envelope{auth = {<<>>, <<>>}}
-                            });
+                            sasl_response(Parameters, State#state{waitingauth = 'plain'});
                         <<"PLAIN">> ->
                             send(State, "334\r\n"),
-                            {ok, State#state{
-                                waitingauth = 'plain',
-                                envelope = Envelope#envelope{auth = {<<>>, <<>>}}
-                            }};
+                            {ok, State#state{waitingauth = 'plain'}};
                         <<"CRAM-MD5">> ->
                             % ensure crypto is started, we're gonna need it
                             application:ensure_started(crypto),
@@ -633,8 +631,7 @@ handle_request(
                             send(State, ["334 ", String, "\r\n"]),
                             {ok, State#state{
                                 waitingauth = 'cram-md5',
-                                authdata = base64:decode(String),
-                                envelope = Envelope#envelope{auth = {<<>>, <<>>}}
+                                authdata = base64:decode(String)
                             }}
                         %"DIGEST-MD5" -> % TODO finish this? (see rfc 2831)
                         %crypto:start(), % ensure crypto is started, we're gonna need it
@@ -997,11 +994,7 @@ handle_request({Verb, Args}, #state{module = Module, callbackstate = OldCallback
 
 %% @doc handle SASL client response to `334' challenge - RFC-4954
 % the client sends a response to auth-cram-md5
-handle_sasl(
-    UserDigest,
-    #state{waitingauth = 'cram-md5', envelope = #envelope{auth = {<<>>, <<>>}}, authdata = AuthData} =
-        State
-) ->
+handle_sasl(UserDigest, #state{waitingauth = 'cram-md5', authdata = AuthData} = State) ->
     case binstr:split(UserDigest, <<" ">>) of
         [Username, Digest] ->
             try_auth('cram-md5', Username, {Digest, AuthData}, State#state{authdata = undefined});
@@ -1009,9 +1002,7 @@ handle_sasl(
             reject_sasl("501 5.5.2 Malformed authentication response", State)
     end;
 % the client sends a \0username\0password response to auth-plain
-handle_sasl(
-    UserPass, #state{waitingauth = 'plain', envelope = #envelope{auth = {<<>>, <<>>}}} = State
-) ->
+handle_sasl(UserPass, #state{waitingauth = 'plain'} = State) ->
     case binstr:split(UserPass, <<0>>) of
         [_Identity, Username, Password] ->
             try_auth('plain', Username, Password, State);
@@ -1020,21 +1011,15 @@ handle_sasl(
         _ ->
             reject_sasl("501 5.5.2 Malformed authentication response", State)
     end;
-% the client sends a username response to auth-login
-handle_sasl(
-    Username, #state{waitingauth = 'login', envelope = #envelope{auth = {<<>>, <<>>}}} = State
-) ->
-    Envelope = State#state.envelope,
+% the client sends a username response to auth-login (or its initial response)
+handle_sasl(Username, #state{waitingauth = 'login', authdata = undefined} = State) ->
     % smtp_socket:send(Socket, "334 " ++ base64:encode_to_string("Password:")),
     send(State, "334 UGFzc3dvcmQ6\r\n"),
-    % store the provided username in envelope.auth
-    NewState = State#state{envelope = Envelope#envelope{auth = {Username, <<>>}}},
-    {ok, NewState};
+    % keep the username, which can be empty, until the password comes
+    {ok, State#state{authdata = Username}};
 % the client sends a password response to auth-login
-handle_sasl(
-    Password, #state{waitingauth = 'login', envelope = #envelope{auth = {Username, <<>>}}} = State
-) ->
-    try_auth('login', Username, Password, State).
+handle_sasl(Password, #state{waitingauth = 'login', authdata = Username} = State) ->
+    try_auth('login', Username, Password, State#state{authdata = undefined}).
 
 %% RFC 4954 §4: a client's base64 SASL response, sent on the AUTH line (an
 %% initial response) or after a "334" challenge. "*" cancels the exchange,
@@ -1052,13 +1037,9 @@ sasl_response(Base64, State) ->
     end.
 
 %% Ends a SASL exchange with Reply, without authenticating.
-reject_sasl(Reply, #state{envelope = Envelope} = State) ->
+reject_sasl(Reply, State) ->
     send(State, [Reply, "\r\n"]),
-    {ok, State#state{
-        waitingauth = false,
-        authdata = undefined,
-        envelope = Envelope#envelope{auth = {<<>>, <<>>}}
-    }}.
+    {ok, State#state{waitingauth = false, authdata = undefined}}.
 
 -spec handle_error(error_class(), any(), #state{}) -> #state{}.
 handle_error(Kind, Details, #state{module = Module, callbackstate = OldCallbackState} = State) ->
@@ -1199,10 +1180,10 @@ try_auth(
     AuthType,
     Username,
     Credential,
-    #state{module = Module, envelope = Envelope, callbackstate = OldCallbackState} = State
+    #state{module = Module, callbackstate = OldCallbackState} = State
 ) ->
     % clear out waiting auth
-    NewState = State#state{waitingauth = false, envelope = Envelope#envelope{auth = {<<>>, <<>>}}},
+    NewState = State#state{waitingauth = false},
     case erlang:function_exported(Module, handle_AUTH, 4) of
         true ->
             case Module:handle_AUTH(AuthType, Username, Credential, OldCallbackState) of

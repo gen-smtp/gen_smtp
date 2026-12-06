@@ -75,6 +75,48 @@ sasl_test_() ->
             end}
         end,
         fun(Sock) ->
+            {"An AUTH LOGIN initial response is the username", fun() ->
+                Username = base64:encode("username"),
+                ?assertEqual(<<"334 UGFzc3dvcmQ6\r\n">>, cmd(Sock, ["AUTH LOGIN ", Username])),
+                ?assertMatch(<<"235 ", _/binary>>, cmd(Sock, base64:encode("PaSSw0rd")))
+            end}
+        end,
+        fun(Sock) ->
+            {"* cancels AUTH LOGIN after an initial response", fun() ->
+                Username = base64:encode("username"),
+                ?assertEqual(<<"334 UGFzc3dvcmQ6\r\n">>, cmd(Sock, ["AUTH LOGIN ", Username])),
+                ?assertMatch(<<"501 5.0.0 ", _/binary>>, cmd(Sock, "*")),
+                ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, "NOOP"))
+            end}
+        end,
+        fun(Sock) ->
+            {"An undecodable AUTH LOGIN initial response gets 501", fun() ->
+                ?assertMatch(<<"501 5.5.2 ", _/binary>>, cmd(Sock, "AUTH LOGIN !!!not-base64")),
+                ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, "NOOP"))
+            end}
+        end,
+        fun(Sock) ->
+            {"* as the AUTH LOGIN initial response cancels it", fun() ->
+                ?assertMatch(<<"501 5.0.0 ", _/binary>>, cmd(Sock, "AUTH LOGIN *")),
+                ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, "NOOP"))
+            end}
+        end,
+        fun(Sock) ->
+            {"An empty AUTH LOGIN initial response (=) is an empty username", fun() ->
+                ?assertEqual(<<"334 UGFzc3dvcmQ6\r\n">>, cmd(Sock, "AUTH LOGIN =")),
+                ?assertMatch(<<"535 ", _/binary>>, cmd(Sock, base64:encode("PaSSw0rd"))),
+                ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, "NOOP"))
+            end}
+        end,
+        fun(Sock) ->
+            {"An empty username in response to 334 is followed by the password", fun() ->
+                ?assertEqual(<<"334 VXNlcm5hbWU6\r\n">>, cmd(Sock, "AUTH LOGIN")),
+                ?assertEqual(<<"334 UGFzc3dvcmQ6\r\n">>, cmd(Sock, "")),
+                ?assertMatch(<<"535 ", _/binary>>, cmd(Sock, base64:encode("PaSSw0rd"))),
+                ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, "NOOP"))
+            end}
+        end,
+        fun(Sock) ->
             {"Well-formed PLAIN responses still authenticate", fun() ->
                 ?assertMatch(<<"235 ", _/binary>>, cmd(Sock, ["AUTH PLAIN ", plain()]))
             end}
