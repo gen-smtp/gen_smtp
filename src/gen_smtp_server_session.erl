@@ -47,6 +47,11 @@
 % The line that ends message data (RFC 5321 §4.1.1.4), with the
 % CRLF that ends the line before it.
 -define(DATA_END, <<"\r\n.\r\n">>).
+%% How long a client may stay quiet in a message that cannot end, before the
+%% session replies and closes the connection: after the message has been
+%% rejected (see discard_data/6), or after what looks like an end-of-data line
+%% with bare newlines (see quiet/7).
+-define(DATA_STALL_TIMEOUT, 5000).
 
 %% External API
 -export([start_link/3, start_link/4]).
@@ -274,14 +279,22 @@ handle_cast(_Msg, State) ->
 %% the rest of the message (see discard_data/6), with the bytes that followed
 %% the end-of-data line. The reply is sent at the end of the message, and no
 %% part of the message is read as a command.
-handle_info({receive_data, {error, size_exceeded}, Rest}, #state{readmessage = true} = State) ->
-    send(State, "552 Message too large\r\n"),
-    State1 = handle_error(data_rejected, size_exceeded, State),
-    end_data(Rest, State1);
-handle_info({receive_data, {error, bare_newline}, Rest}, #state{readmessage = true} = State) ->
-    send(State, "451 Bare newline detected\r\n"),
-    State1 = handle_error(data_rejected, bare_neline, State),
-    end_data(Rest, State1);
+%%
+%% If the client goes quiet before the end-of-data line instead (stalled),
+%% for example because it ends its lines, the last one included, with bare
+%% LFs, the reply is sent then and the connection is closed, so nothing the
+%% client sends after it is read as a command either.
+handle_info({receive_data, {error, Reason}, Rest}, #state{readmessage = true} = State) when
+    Reason =:= size_exceeded; Reason =:= bare_newline
+->
+    State1 = reject_data(Reason, State),
+    case Rest of
+        stalled ->
+            send(State1, "421 Error: timeout exceeded\r\n"),
+            {stop, normal, State1};
+        _ ->
+            end_data(Rest, State1)
+    end;
 handle_info({receive_data, {error, Other}}, #state{readmessage = true} = State) ->
     State1 = handle_error(data_receive_error, Other, State),
     {stop, {error_receiving_data, Other}, State1};
@@ -1041,6 +1054,15 @@ reject_sasl(Reply, State) ->
     send(State, [Reply, "\r\n"]),
     {ok, State#state{waitingauth = false, authdata = undefined}}.
 
+%% Replies to a message rejected while it was received, and reports it to the
+%% callback module.
+reject_data(size_exceeded, State) ->
+    send(State, "552 Message too large\r\n"),
+    handle_error(data_rejected, size_exceeded, State);
+reject_data(bare_newline, State) ->
+    send(State, "451 Bare newline detected\r\n"),
+    handle_error(data_rejected, bare_neline, State).
+
 -spec handle_error(error_class(), any(), #state{}) -> #state{}.
 handle_error(Kind, Details, #state{module = Module, callbackstate = OldCallbackState} = State) ->
     case erlang:function_exported(Module, handle_error, 3) of
@@ -1242,21 +1264,70 @@ receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) 
                         ?LOGGER_META
                     ),
                     % eventually we'll either get data or a different error, just keep retrying
-                    receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
+                    quiet(Acc, Transport, Socket, Size, MaxSize, Session, Options);
                 Index ->
                     end_of_data(Packet, Index, Acc2, Session, Options)
             end;
         {error, timeout} ->
-            receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
+            quiet(Acc, Transport, Socket, Size, MaxSize, Session, Options);
         {error, Reason} ->
             ?LOG_WARNING("SMTP receive error: ~p", [Reason], ?LOGGER_META),
             Session ! {receive_data, {error, Reason}}
     end.
 
+%% The client has sent nothing for a second, and its message has not ended.
+%% If the data so far ends with a line holding only a dot, with bare newlines
+%% around it (<LF>.<LF>), the client may take that for the end of its message
+%% and wait for the reply: only <CRLF>.<CRLF> ends a message. If it stays
+%% quiet, the message is rejected for its bare newlines, and the session
+%% closes the connection. The message is never taken to end there: a client
+%% that pauses after <LF>.<LF> and goes on could then smuggle commands.
+quiet(Acc, Transport, Socket, Size, MaxSize, Session, Options) ->
+    case bare_end_of_data(tail_bytes(Acc, byte_size(?DATA_END))) of
+        false ->
+            receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
+        true ->
+            case Transport:recv(Socket, 0, ?DATA_STALL_TIMEOUT) of
+                {ok, Packet} ->
+                    got_data(Packet, Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
+                {error, timeout} ->
+                    Session ! {receive_data, {error, bare_newline}, stalled};
+                {error, Reason} ->
+                    ?LOG_WARNING("SMTP receive error: ~p", [Reason], ?LOGGER_META),
+                    Session ! {receive_data, {error, Reason}}
+            end
+    end.
+
+%% Whether Tail, the end of a message's data, is a line holding only a dot
+%% with bare newlines around it: <LF>.<LF>, <CR>.<CR>, <CRLF>.<LF> and the
+%% like. <CRLF>.<CR> can be the start of <CRLF>.<CRLF>.
+bare_end_of_data(Tail) ->
+    case re:run(Tail, "(\r\n|\r|\n)\\.(\r\n|\r|\n)\\z", [{capture, all_but_first, binary}]) of
+        {match, [<<"\r\n">>, <<"\r\n">>]} -> false;
+        {match, [<<"\r\n">>, <<"\r">>]} -> false;
+        {match, _} -> true;
+        nomatch -> false
+    end.
+
+%% The last N bytes of the data in Acc (latest packet first), or all of it.
+tail_bytes(Acc, N) ->
+    tail_bytes(Acc, N, <<>>).
+
+tail_bytes([], _N, Tail) ->
+    Tail;
+tail_bytes([Packet | Acc], N, Tail) ->
+    Bin = <<Packet/binary, Tail/binary>>,
+    case byte_size(Bin) >= N of
+        true -> binary:part(Bin, byte_size(Bin) - N, N);
+        false -> tail_bytes(Acc, N, Bin)
+    end.
+
 %% After a rejection (bare newline, size), reads and discards the rest of the
 %% message up to the end-of-data line, then reports the rejection with the
 %% bytes that followed that line. Prev is the end of the data before Packet,
-%% so that an end-of-data line split across two reads is found.
+%% so that an end-of-data line split across two reads is found. A client that
+%% goes quiet before that line, such as one that ends it with bare LFs
+%% (<LF>.<LF>), is reported as stalled.
 discard_data(Prev, Packet, Transport, Socket, Session, Reason) ->
     Bin = <<Prev/binary, Packet/binary>>,
     case binary:match(Bin, ?DATA_END) of
@@ -1264,15 +1335,11 @@ discard_data(Prev, Packet, Transport, Socket, Session, Reason) ->
             Rest = binary:part(Bin, Pos + Len, byte_size(Bin) - Pos - Len),
             Session ! {receive_data, {error, Reason}, Rest};
         nomatch ->
-            Next =
-                case Transport:recv(Socket, 0, 1000) of
-                    % the session's inactivity timeout ends a client that stalls
-                    {error, timeout} -> {ok, <<>>};
-                    Received -> Received
-                end,
-            case Next of
+            case Transport:recv(Socket, 0, ?DATA_STALL_TIMEOUT) of
                 {ok, More} ->
                     discard_data(last_bytes(Bin), More, Transport, Socket, Session, Reason);
+                {error, timeout} ->
+                    Session ! {receive_data, {error, Reason}, stalled};
                 {error, Error} ->
                     ?LOG_WARNING("SMTP receive error: ~p", [Error], ?LOGGER_META),
                     Session ! {receive_data, {error, Error}}
@@ -3508,6 +3575,22 @@ stray_newline_test_() ->
             ?assertEqual(<<"foo">>, bare_newlines(strip, <<"fo\ro\n\r">>)),
             ?assertEqual(<<"foo\r\n">>, bare_newlines(strip, <<"foo\r\n">>)),
             ?assertEqual(<<"bar\r\nfoo\r\n">>, bare_newlines(strip, <<"bar\r\n\nfoo\r\n">>))
+        end},
+        {"An end-of-data line with bare newlines is recognised", fun() ->
+            ?assert(bare_end_of_data(<<"x\n.\n">>)),
+            ?assert(bare_end_of_data(<<"x\r.\r">>)),
+            ?assert(bare_end_of_data(<<"\r\n.\n">>)),
+            ?assert(bare_end_of_data(<<"x\n.\r\n">>)),
+            ?assertNot(bare_end_of_data(<<"\r\n.\r\n">>)),
+            ?assertNot(bare_end_of_data(<<"x\r\n.\r">>)),
+            ?assertNot(bare_end_of_data(<<"x\n.x\n">>)),
+            ?assertNot(bare_end_of_data(<<"x\r\n">>)),
+            ?assertNot(bare_end_of_data(<<>>))
+        end},
+        {"The end of the data is taken across packets", fun() ->
+            ?assertEqual(<<"oo\n.\n">>, tail_bytes([<<"\n">>, <<".">>, <<"foo\n">>], 5)),
+            ?assertEqual(<<"ab">>, tail_bytes([<<"b">>, <<"a">>], 5)),
+            ?assertEqual(<<>>, tail_bytes([], 5))
         end},
         {"Ignoring them should work", fun() ->
             ?assertEqual(<<"foo">>, bare_newlines(ignore, <<"foo">>)),

@@ -41,6 +41,33 @@ bare_newline_test_() ->
                     ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, "\n\r\nbody\r\n.")),
                     ?assertEqual(<<"Subject: x\r\n\r\nbody">>, data())
                 end}
+            end,
+            fun(Sock) ->
+                {"fix: a client that ends its message with <LF>.<LF> gets 451",
+                    {timeout, 20, fun() ->
+                        start_data(Sock),
+                        ok = gen_tcp:send(Sock, "Subject: x\n\nbody\n.\n"),
+                        ?assertMatch(<<"451 ", _/binary>>, reply(Sock, 10000)),
+                        ?assertMatch(<<"421 ", _/binary>>, reply(Sock)),
+                        ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 2000)),
+                        ?assertEqual(
+                            none,
+                            receive
+                                {data, _} -> more
+                            after 0 -> none
+                            end
+                        )
+                    end}}
+            end,
+            fun(Sock) ->
+                {"fix: a client that pauses in its message is not cut off",
+                    {timeout, 20, fun() ->
+                        start_data(Sock),
+                        ok = gen_tcp:send(Sock, "Subject: x\n\nbody\r\n"),
+                        timer:sleep(7000),
+                        ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, ".")),
+                        ?assertEqual(<<"Subject: x\r\n\r\nbody">>, data())
+                    end}}
             end
         ]},
         {foreach, local, fun() -> setup(false) end, fun cleanup/1, [
@@ -140,11 +167,14 @@ cmd(Sock, Line) ->
 
 %% Reads one reply, joining the lines of a multi-line one.
 reply(Sock) ->
-    reply(Sock, <<>>).
+    reply(Sock, 2000).
 
-reply(Sock, Acc) ->
-    {ok, Line} = gen_tcp:recv(Sock, 0, 2000),
+reply(Sock, Timeout) ->
+    reply(Sock, Timeout, <<>>).
+
+reply(Sock, Timeout, Acc) ->
+    {ok, Line} = gen_tcp:recv(Sock, 0, Timeout),
     case Line of
-        <<_:3/binary, "-", _/binary>> -> reply(Sock, <<Acc/binary, Line/binary>>);
+        <<_:3/binary, "-", _/binary>> -> reply(Sock, Timeout, <<Acc/binary, Line/binary>>);
         _ -> <<Acc/binary, Line/binary>>
     end.

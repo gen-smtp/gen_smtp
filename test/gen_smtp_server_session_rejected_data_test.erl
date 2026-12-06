@@ -52,6 +52,29 @@ rejected_data_test_() ->
             end}
         end,
         fun(Sock) ->
+            {"A client that ends a rejected message with <LF>.<LF> gets its 451",
+                {timeout, 20, fun() ->
+                    start_data(Sock),
+                    ok = gen_tcp:send(Sock, "Subject: x\n\nbody\n.\n"),
+                    %% It waits for the reply; the session replies once it has
+                    %% been quiet for a few seconds, and closes the connection.
+                    ?assertMatch(<<"451 ", _/binary>>, reply(Sock, 10000)),
+                    ?assertMatch(<<"421 ", _/binary>>, reply(Sock)),
+                    ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 2000))
+                end}}
+        end,
+        fun(Sock) ->
+            {"A client that goes quiet in a message over the size limit gets its 552",
+                {timeout, 20, fun() ->
+                    start_data(Sock),
+                    Body = binary:copy(<<"VRFY root\r\n">>, 4 * ?MAX_SIZE div 11),
+                    ok = gen_tcp:send(Sock, [<<"Subject: big\r\n\r\n">>, Body]),
+                    ?assertMatch(<<"552 ", _/binary>>, reply(Sock, 10000)),
+                    ?assertMatch(<<"421 ", _/binary>>, reply(Sock)),
+                    ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 2000))
+                end}}
+        end,
+        fun(Sock) ->
             {"A message is accepted after a rejected one", fun() ->
                 start_data(Sock),
                 ?assertMatch(<<"451 ", _/binary>>, cmd(Sock, "Subject: x\nbad\r\n.")),
@@ -93,15 +116,16 @@ cmd(Sock, Line) ->
 
 %% Reads one reply, joining the lines of a multi-line one.
 reply(Sock) ->
-    reply(Sock, <<>>).
+    reply(Sock, 2000).
 
-reply(Sock, Acc) ->
-    {ok, Line} = recv(Sock),
+reply(Sock, Timeout) ->
+    reply(Sock, Timeout, <<>>).
+
+reply(Sock, Timeout, Acc) ->
+    {ok, Line} = gen_tcp:recv(Sock, 0, Timeout),
     case Line of
-        <<_:3/binary, "-", _/binary>> -> reply(Sock, <<Acc/binary, Line/binary>>);
+        <<_:3/binary, "-", _/binary>> -> reply(Sock, Timeout, <<Acc/binary, Line/binary>>);
         _ -> <<Acc/binary, Line/binary>>
     end.
 
 send(Sock, Data) -> gen_tcp:send(Sock, Data).
-
-recv(Sock) -> gen_tcp:recv(Sock, 0, 2000).
