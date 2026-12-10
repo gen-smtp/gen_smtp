@@ -36,6 +36,7 @@
 
 %10mb
 -define(DEFAULT_MAXSIZE, 10485760).
+-define(DEFAULT_MAX_RECIPIENTS, 100).
 -define(BUILTIN_EXTENSIONS, [
     {"SIZE", integer_to_list(?DEFAULT_MAXSIZE)},
     {"8BITMIME", true},
@@ -101,6 +102,7 @@
     | {allow_bare_newlines, false | ignore | fix | strip}
     | {hostname, inet:hostname()}
     | {protocol, smtp | lmtp}
+    | {max_recipients, pos_integer() | infinity}
     | {tls_options, [tls_opt()]}
 ].
 
@@ -743,7 +745,9 @@ handle_request(
             send(State, "503 Error: Nested MAIL command\r\n"),
             {ok, State}
     end;
-handle_request({<<"RCPT">> = C, _Args}, #state{envelope = undefined} = State) ->
+handle_request({<<"RCPT">> = C, _Args}, #state{envelope = Envelope} = State) when
+    Envelope =:= undefined orelse Envelope#envelope.from =:= undefined
+->
     send(State, "503 Error: need MAIL command\r\n"),
     State1 = handle_error(out_of_order, C, State),
     {ok, State1};
@@ -753,13 +757,18 @@ handle_request(
         envelope = Envelope,
         module = Module,
         callbackstate = OldCallbackState,
-        extensions = Extensions
+        extensions = Extensions,
+        options = Options
     } = State
 ) ->
     case binstr:strpos(binstr:to_upper(Args), <<"TO:">>) of
         1 ->
             Address = binstr:strip(binstr:substr(Args, 4), left, $\s),
-            case parse_encoded_address(Address, has_extension(Extensions, "SMTPUTF8") =/= false) of
+            case
+                parse_encoded_address(
+                    Address, has_extension(Extensions, "SMTPUTF8") =/= false
+                )
+            of
                 error ->
                     send(State, "501 Bad recipient address syntax\r\n"),
                     {ok, State};
@@ -768,19 +777,30 @@ handle_request(
                     send(State, "501 Bad recipient address syntax\r\n"),
                     {ok, State};
                 {ParsedAddress, <<>>} ->
-                    ?LOG_DEBUG("To address ~s (parsed as ~s)", [Address, ParsedAddress], ?LOGGER_META),
-                    case Module:handle_RCPT(ParsedAddress, OldCallbackState) of
-                        {ok, CallbackState} ->
-                            send(State, "250 recipient Ok\r\n"),
-                            {ok, State#state{
-                                envelope = Envelope#envelope{
-                                    to = Envelope#envelope.to ++ [ParsedAddress]
-                                },
-                                callbackstate = CallbackState
-                            }};
-                        {error, Message, CallbackState} ->
-                            send(State, [Message, "\r\n"]),
-                            {ok, State#state{callbackstate = CallbackState}}
+                    MaxRecipients = proplists:get_value(max_recipients, Options, ?DEFAULT_MAX_RECIPIENTS),
+                    case MaxRecipients =/= infinity andalso length(Envelope#envelope.to) >= MaxRecipients of
+                        true ->
+                            send(State, "452 Too many recipients\r\n"),
+                            {ok, State};
+                        false ->
+                            ?LOG_DEBUG(
+                                "To address ~s (parsed as ~s)",
+                                [Address, ParsedAddress],
+                                ?LOGGER_META
+                            ),
+                            case Module:handle_RCPT(ParsedAddress, OldCallbackState) of
+                                {ok, CallbackState} ->
+                                    send(State, "250 recipient Ok\r\n"),
+                                    {ok, State#state{
+                                        envelope = Envelope#envelope{
+                                            to = Envelope#envelope.to ++ [ParsedAddress]
+                                        },
+                                        callbackstate = CallbackState
+                                    }};
+                                {error, Message, CallbackState} ->
+                                    send(State, [Message, "\r\n"]),
+                                    {ok, State#state{callbackstate = CallbackState}}
+                            end
                     end;
                 {ParsedAddress, ExtraInfo} ->
                     % TODO - are there even any RCPT extensions?
@@ -3728,5 +3748,87 @@ smtp_session_nomaxsize_test_() ->
                 end}
             end
         ]}.
+
+smtp_session_max_recipients_test_() ->
+    WithSession = fun(SessionOpts, Fun) ->
+        application:ensure_all_started(gen_smtp),
+        {ok, _Pid} = gen_smtp_server:start(
+            smtp_server_example,
+            [
+                {sessionoptions, SessionOpts},
+                {domain, "localhost"},
+                {port, 9877}
+            ]
+        ),
+        {ok, CSock} = smtp_socket:connect(tcp, "localhost", 9877),
+        RecvLine = fun() ->
+            {ok, Line} = smtp_socket:recv(CSock, 0, 2000),
+            Line
+        end,
+        DrainEhlo = fun F() ->
+            case RecvLine() of
+                "250 " ++ _ -> ok;
+                "250-" ++ _ -> F()
+            end
+        end,
+        try
+            ?assertMatch("220 localhost" ++ _, RecvLine()),
+            smtp_socket:send(CSock, "EHLO somehost.com\r\n"),
+            ok = DrainEhlo(),
+            Fun(CSock, RecvLine)
+        after
+            gen_smtp_server:stop(gen_smtp_server),
+            smtp_socket:close(CSock)
+        end
+    end,
+    SendRecipients = fun(CSock, RecvLine, Count) ->
+        lists:foreach(
+            fun(I) ->
+                Cmd = io_lib:format("RCPT TO:<u~p@somehost.com>\r\n", [I]),
+                smtp_socket:send(CSock, Cmd),
+                ?assertMatch("250 " ++ _, RecvLine())
+            end,
+            lists:seq(1, Count)
+        )
+    end,
+    [
+        {"Rejects recipients beyond configured max_recipients, requires MAIL first, and resets on RSET", fun() ->
+            WithSession([{max_recipients, 2}], fun(CSock, RecvLine) ->
+                smtp_socket:send(CSock, "RCPT TO:<early@somehost.com>\r\n"),
+                ?assertMatch("503 " ++ _, RecvLine()),
+                smtp_socket:send(CSock, "MAIL FROM:<user@otherhost>\r\n"),
+                ?assertMatch("250 " ++ _, RecvLine()),
+                SendRecipients(CSock, RecvLine, 2),
+                smtp_socket:send(CSock, "RCPT TO:\r\n"),
+                ?assertMatch("501 " ++ _, RecvLine()),
+                smtp_socket:send(CSock, "RCPT TO:<c@somehost.com>\r\n"),
+                ?assertMatch("452 " ++ _, RecvLine()),
+                smtp_socket:send(CSock, "RSET\r\n"),
+                ?assertMatch("250 " ++ _, RecvLine()),
+                smtp_socket:send(CSock, "RCPT TO:<after-rset@somehost.com>\r\n"),
+                ?assertMatch("503 " ++ _, RecvLine()),
+                smtp_socket:send(CSock, "MAIL FROM:<user@otherhost>\r\n"),
+                ?assertMatch("250 " ++ _, RecvLine()),
+                smtp_socket:send(CSock, "RCPT TO:<d@somehost.com>\r\n"),
+                ?assertMatch("250 " ++ _, RecvLine())
+            end)
+        end},
+        {"Enforces default 100-recipient limit", fun() ->
+            WithSession([], fun(CSock, RecvLine) ->
+                smtp_socket:send(CSock, "MAIL FROM:<user@otherhost>\r\n"),
+                ?assertMatch("250 " ++ _, RecvLine()),
+                SendRecipients(CSock, RecvLine, 100),
+                smtp_socket:send(CSock, "RCPT TO:<u101@somehost.com>\r\n"),
+                ?assertMatch("452 " ++ _, RecvLine())
+            end)
+        end},
+        {"Allows overriding limit with max_recipients infinity", fun() ->
+            WithSession([{max_recipients, infinity}], fun(CSock, RecvLine) ->
+                smtp_socket:send(CSock, "MAIL FROM:<user@otherhost>\r\n"),
+                ?assertMatch("250 " ++ _, RecvLine()),
+                SendRecipients(CSock, RecvLine, 101)
+            end)
+        end}
+    ].
 
 -endif.
