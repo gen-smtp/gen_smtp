@@ -219,6 +219,9 @@ Session options are:
   [Mail Transfer Agents (MTA)](https://en.wikipedia.org/wiki/Message_transfer_agent), like Postfix, Exim and OpenSMTPD to
   send incoming email to local mail-handling applications that usually don't have a delivery queue.
   The default value of this option is `smtp`.
+* `{max_recipients, pos_integer() | infinity}` - maximum number of accepted
+  `RCPT TO` recipients per message envelope before replying with `452 Too many recipients`.
+  Default: `100`.
 * `{callbackoptions, any()}` - value will be passed as 4th argument to callback module's `init/4`
 
 You can connect and test this using the `gen_smtp_client` via something like:
