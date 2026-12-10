@@ -77,6 +77,7 @@
 -define(LOGGER_META, #{domain => [gen_smtp]}).
 
 -define(DEFAULT_MIME_VERSION, <<"1.0">>).
+-define(DEFAULT_MAX_DEPTH, 64).
 
 -define(DEFAULT_OPTIONS, [
     % default encoding is utf-8 if we can find the iconv module
@@ -134,21 +135,23 @@
     | {dkim, dkim_options()}
     | {allow_missing_version, boolean()}
     | {default_mime_version, binary()}
+    | {max_depth, non_neg_integer() | infinity}
 ].
 
 -spec decode(Email :: binary()) -> mimetuple().
 %% @doc Decode a MIME email from a binary.
 decode(All) ->
-    {Headers, Body} = parse_headers(All),
-    decode(Headers, Body, ?DEFAULT_OPTIONS).
+    decode(All, ?DEFAULT_OPTIONS).
 
 -spec decode(Email :: binary(), Options :: options()) -> mimetuple().
 %% @doc Decode with custom options
 decode(All, Options) when is_binary(All), is_list(Options) ->
+    MaxDepth = proplists:get_value(max_depth, Options, ?DEFAULT_MAX_DEPTH),
     {Headers, Body} = parse_headers(All),
-    decode(Headers, Body, Options).
+    decode(Headers, Body, Options, 0, MaxDepth).
 
-decode(OrigHeaders, Body, Options) ->
+decode(OrigHeaders, Body, Options, Depth, MaxDepth) ->
+    check_depth(Depth, MaxDepth),
     ?LOG_DEBUG("headers: ~p", [OrigHeaders], ?LOGGER_META),
     Encoding = proplists:get_value(encoding, Options, none),
     %FixedHeaders = fix_headers(Headers),
@@ -159,7 +162,7 @@ decode(OrigHeaders, Body, Options) ->
             case parse_content_type(get_header_value(<<"Content-Type">>, Headers)) of
                 {<<"multipart">>, _SubType, _Parameters} when AllowMissingVersion ->
                     MimeVersion = proplists:get_value(default_mime_version, Options, ?DEFAULT_MIME_VERSION),
-                    decode_component(Headers, Body, MimeVersion, Options);
+                    decode_component(Headers, Body, MimeVersion, Options, Depth, MaxDepth);
                 {<<"multipart">>, _SubType, _Parameters} ->
                     erlang:error(non_mime_multipart);
                 {Type, SubType, CTParameters} ->
@@ -192,7 +195,7 @@ decode(OrigHeaders, Body, Options) ->
                         decode_body(get_header_value(<<"Content-Transfer-Encoding">>, Headers), Body)}
             end;
         Other ->
-            decode_component(Headers, Body, Other, Options)
+            decode_component(Headers, Body, Other, Options, Depth, MaxDepth)
     end.
 
 -spec encode(MimeMail :: mimetuple()) -> binary().
@@ -201,10 +204,13 @@ encode(MimeMail) ->
 
 %% @doc Encode a MIME tuple to a binary.
 encode({Type, Subtype, Headers, ContentTypeParams, Parts}, Options) ->
-    {FixedParams, FixedHeaders} = ensure_content_headers(Type, Subtype, ContentTypeParams, Headers, Parts, true),
+    MaxDepth = proplists:get_value(max_depth, Options, ?DEFAULT_MAX_DEPTH),
+    check_depth(0, MaxDepth),
+    {FixedParams, FixedHeaders, PreparedParts} =
+        prepare_encode_headers(Type, Subtype, ContentTypeParams, Headers, Parts, true, 0, MaxDepth),
     CheckedHeaders = check_headers(FixedHeaders),
     EncodedBody = binstr:join(
-        encode_component(Type, Subtype, CheckedHeaders, FixedParams, Parts),
+        encode_component(Type, Subtype, CheckedHeaders, FixedParams, PreparedParts, 0, MaxDepth),
         "\r\n"
     ),
     EncodedHeaders = encode_headers(CheckedHeaders),
@@ -339,7 +345,8 @@ convert(To, From, Data) ->
     Result = iconv:convert(From, To, Data),
     {ok, Result}.
 
-decode_component(Headers, Body, MimeVsn = <<"1.0", _/binary>>, Options) ->
+decode_component(Headers, Body, MimeVsn = <<"1.0", _/binary>>, Options, Depth, MaxDepth) ->
+    check_depth(Depth, MaxDepth),
     case parse_content_disposition(get_header_value(<<"Content-Disposition">>, Headers)) of
         {Disposition, DispositionParams} ->
             ok;
@@ -364,7 +371,9 @@ decode_component(Headers, Body, MimeVsn = <<"1.0", _/binary>>, Options) ->
                         disposition_params => DispositionParams
                     },
                     {<<"multipart">>, SubType, Headers, Parameters2,
-                        split_body_by_boundary(Body, list_to_binary(["--", Boundary]), MimeVsn, Options)}
+                        split_body_by_boundary(
+                            Body, list_to_binary(["--", Boundary]), MimeVsn, Options, Depth + 1, MaxDepth
+                        )}
             end;
         {<<"message">>, <<"rfc822">>, Parameters} ->
             {NewHeaders, NewBody} = parse_headers(Body),
@@ -373,7 +382,8 @@ decode_component(Headers, Body, MimeVsn = <<"1.0", _/binary>>, Options) ->
                 disposition => Disposition,
                 disposition_params => DispositionParams
             },
-            {<<"message">>, <<"rfc822">>, Headers, Parameters2, decode(NewHeaders, NewBody, Options)};
+            {<<"message">>, <<"rfc822">>, Headers, Parameters2,
+                decode(NewHeaders, NewBody, Options, Depth + 1, MaxDepth)};
         {Type, SubType, Parameters} ->
             ?LOG_DEBUG("body is ~s/~s", [Type, SubType], ?LOGGER_META),
             Parameters2 = #{
@@ -400,8 +410,15 @@ decode_component(Headers, Body, MimeVsn = <<"1.0", _/binary>>, Options) ->
             {Type, SubType, Headers, Parameters,
                 decode_body(get_header_value(<<"Content-Transfer-Encoding">>, Headers), Body)}
     end;
-decode_component(_Headers, _Body, Other, _Options) ->
+decode_component(_Headers, _Body, Other, _Options, _Depth, _MaxDepth) ->
     erlang:error({mime_version, Other}).
+
+check_depth(_Depth, infinity) ->
+    ok;
+check_depth(Depth, MaxDepth) when is_integer(MaxDepth), Depth > MaxDepth ->
+    erlang:error(max_depth_exceeded);
+check_depth(_Depth, MaxDepth) when is_integer(MaxDepth) ->
+    ok.
 
 -spec get_header_value(Needle :: binary(), Headers :: [{binary(), binary()}], Default :: any()) -> binary() | any().
 %% @doc Do a case-insensitive header lookup to return that header's value, or the specified default.
@@ -507,7 +524,7 @@ parse_content_disposition(String) ->
     Params = lists:map(F, Parameters),
     {binstr:to_lower(Disposition), Params}.
 
-split_body_by_boundary(Body, Boundary, MimeVsn, Options) ->
+split_body_by_boundary(Body, Boundary, MimeVsn, Options, Depth, MaxDepth) ->
     % find the indices of the first and last boundary
     case {binstr:strpos(Body, Boundary), binstr:strpos(Body, list_to_binary([Boundary, "--"]))} of
         {0, _} ->
@@ -519,7 +536,7 @@ split_body_by_boundary(Body, Boundary, MimeVsn, Options) ->
             % from now on, we can be sure that each boundary is preceded by a CRLF
             Parts = split_body_by_boundary_(NewBody, list_to_binary(["\r\n", Boundary]), [], Options),
             [
-                decode_component(Headers, Body2, MimeVsn, Options)
+                decode_component(Headers, Body2, MimeVsn, Options, Depth, MaxDepth)
              || {Headers, Body2} <- [V || {_, Body3} = V <- Parts, byte_size(Body3) =/= 0]
             ]
     end.
@@ -1200,7 +1217,7 @@ encode_header_value(H, Value) when H =:= <<"Content-Type">>; H =:= <<"Content-Di
 encode_header_value(_, Value) ->
     rfc2047_utf8_encode(Value).
 
-encode_component(_Type, _SubType, _Headers, Params, Body) when is_list(Body) ->
+encode_component(_Type, _SubType, _Headers, Params, Body, Depth, MaxDepth) when is_list(Body) ->
     % is this a multipart component?
     Boundary = proplists:get_value(<<"boundary">>, maps:get(content_type_params, Params)),
     % blank line before start of component
@@ -1209,14 +1226,14 @@ encode_component(_Type, _SubType, _Headers, Params, Body) when is_list(Body) ->
             fun(Part) ->
                 % start with the boundary
                 [list_to_binary([<<"--">>, Boundary])] ++
-                    encode_component_part(Part)
+                    encode_component_part(Part, Depth + 1, MaxDepth)
             end,
             Body
             % final boundary (with /--$/)
         ) ++ [list_to_binary([<<"--">>, Boundary, <<"--">>])] ++
         % blank line at the end of the multipart component
         [<<>>];
-encode_component(_Type, _SubType, Headers, _Params, Body) ->
+encode_component(_Type, _SubType, Headers, _Params, Body, _Depth, _MaxDepth) ->
     % or an inline component?
     %encode_component_part({Type, SubType, Headers, Params, Body})
     encode_body(
@@ -1224,25 +1241,62 @@ encode_component(_Type, _SubType, Headers, _Params, Body) ->
         [Body]
     ).
 
-encode_component_part({<<"multipart">>, SubType, Headers, PartParams, Body}) ->
+encode_component_part({<<"multipart">>, SubType, Headers, PartParams, Body}, Depth, MaxDepth) ->
+    check_depth(Depth, MaxDepth),
     {FixedParams, FixedHeaders} = ensure_content_headers(<<"multipart">>, SubType, PartParams, Headers, Body, false),
     encode_headers(FixedHeaders) ++
-        encode_component(<<"multipart">>, SubType, FixedHeaders, FixedParams, Body);
-encode_component_part({Type, SubType, Headers, PartParams, Body}) ->
-    PartData =
-        case Body of
-            {_, _, _, _, _} -> encode_component_part(Body);
-            String -> [String]
-        end,
-    {_FixedParams, FixedHeaders} = ensure_content_headers(Type, SubType, PartParams, Headers, Body, false),
+        encode_component(<<"multipart">>, SubType, FixedHeaders, FixedParams, Body, Depth, MaxDepth);
+encode_component_part({Type, SubType, Headers, PartParams, Body}, Depth, MaxDepth) ->
+    check_depth(Depth, MaxDepth),
+    {FixedParams, FixedHeaders, PreparedBody} =
+        prepare_encode_headers(Type, SubType, PartParams, Headers, Body, false, Depth, MaxDepth),
     encode_headers(FixedHeaders) ++ [<<>>] ++
-        encode_body(
-            get_header_value(<<"Content-Transfer-Encoding">>, FixedHeaders),
-            PartData
-        );
-encode_component_part(Part) ->
+        encode_component(Type, SubType, FixedHeaders, FixedParams, PreparedBody, Depth, MaxDepth);
+encode_component_part(Part, _Depth, _MaxDepth) ->
     ?LOG_DEBUG("encode_component_part couldn't match Part to: ~p", [Part], ?LOGGER_META),
     [].
+
+prepare_encode_headers(
+    Type,
+    SubType,
+    Parameters,
+    Headers,
+    {BodyType, BodySubType, BodyHeaders, BodyParams, BodyParts},
+    Toplevel,
+    Depth,
+    MaxDepth
+) ->
+    EmbeddedHeaders =
+        case {BodyType, get_header_value(<<"MIME-Version">>, BodyHeaders)} of
+            {<<"multipart">>, undefined} -> [{<<"MIME-Version">>, <<"1.0">>} | BodyHeaders];
+            _ -> BodyHeaders
+        end,
+    PartLines = encode_component_part(
+        {BodyType, BodySubType, EmbeddedHeaders, BodyParams, BodyParts}, Depth + 1, MaxDepth
+    ),
+    PartBin = binstr:join(PartLines, "\r\n"),
+    % RFC 2046 §5.2.1: message/rfc822 cannot use quoted-printable or base64 transport encoding.
+    WrapperHeaders =
+        case get_header_value(<<"Content-Transfer-Encoding">>, Headers) of
+            undefined ->
+                Encoding =
+                    case valid_7bit(PartBin) of
+                        true -> <<"7bit">>;
+                        false -> <<"8bit">>
+                    end,
+                [{<<"Content-Transfer-Encoding">>, Encoding} | Headers];
+            CTE ->
+                case binstr:to_lower(CTE) of
+                    <<"base64">> -> erlang:error({invalid_transfer_encoding, CTE});
+                    <<"quoted-printable">> -> erlang:error({invalid_transfer_encoding, CTE});
+                    _ -> Headers
+                end
+        end,
+    {FixedParams, FixedHeaders} = ensure_content_headers(Type, SubType, Parameters, WrapperHeaders, PartBin, Toplevel),
+    {FixedParams, FixedHeaders, PartBin};
+prepare_encode_headers(Type, SubType, Parameters, Headers, Body, Toplevel, _Depth, _MaxDepth) ->
+    {FixedParams, FixedHeaders} = ensure_content_headers(Type, SubType, Parameters, Headers, Body, Toplevel),
+    {FixedParams, FixedHeaders, Body}.
 
 encode_body(undefined, Body) ->
     Body;
@@ -3602,5 +3656,116 @@ dkim_sign_ed25519_encrypted_key_test_() ->
         false ->
             []
     end.
+
+max_depth_test_() ->
+    Leaf = {<<"text">>, <<"plain">>, [{<<"Content-Type">>, <<"text/plain">>}], #{}, <<"leaf">>},
+    NestMultipart = fun(N) ->
+        lists:foldl(
+            fun(Idx, Inner) ->
+                Boundary = integer_to_binary(Idx),
+                Headers =
+                    case Idx =:= N of
+                        true -> [{<<"From">>, <<"sender@example.com">>}];
+                        false -> []
+                    end,
+                {<<"multipart">>, <<"mixed">>, Headers, #{content_type_params => [{<<"boundary">>, Boundary}]}, [Inner]}
+            end,
+            Leaf,
+            lists:seq(1, N)
+        )
+    end,
+    NestRfc822 = fun(N) ->
+        Inner = lists:foldl(
+            fun(_, Acc) ->
+                {<<"message">>, <<"rfc822">>,
+                    [
+                        {<<"Content-Type">>, <<"message/rfc822">>},
+                        {<<"Content-Transfer-Encoding">>, <<"7bit">>}
+                    ],
+                    #{}, Acc}
+            end,
+            Leaf,
+            lists:seq(1, N - 1)
+        ),
+        {<<"multipart">>, <<"mixed">>, [{<<"From">>, <<"sender@example.com">>}],
+            #{content_type_params => [{<<"boundary">>, <<"b">>}]}, [Inner]}
+    end,
+    NestRawRfc822 = fun(N) ->
+        lists:foldl(
+            fun(_, Inner) ->
+                <<"From: sender@example.com\r\nMIME-Version: 1.0\r\nContent-Type: message/rfc822\r\n\r\n",
+                    Inner/binary>>
+            end,
+            <<"From: sender@example.com\r\nContent-Type: text/plain\r\n\r\nleaf">>,
+            lists:seq(1, N)
+        )
+    end,
+    [
+        {"allows nesting up to default max_depth", fun() ->
+            Email = NestMultipart(64),
+            Encoded = encode(Email),
+            {<<"multipart">>, <<"mixed">>, _, _, _} = decode(Encoded)
+        end},
+        {"rejects multipart nesting beyond default max_depth on decode and encode", fun() ->
+            Deep = NestMultipart(65),
+            ?assertError(max_depth_exceeded, encode(Deep)),
+            Encoded = encode(Deep, [{max_depth, infinity}]),
+            ?assertError(max_depth_exceeded, decode(Encoded)),
+            {<<"multipart">>, <<"mixed">>, _, _, _} = decode(Encoded, [{max_depth, infinity}])
+        end},
+        {"rejects message/rfc822 nesting beyond custom max_depth", fun() ->
+            Deep = NestRfc822(4),
+            ?assertError(max_depth_exceeded, encode(Deep, [{max_depth, 3}])),
+            RawDeep = NestRawRfc822(4),
+            ?assertError(max_depth_exceeded, decode(RawDeep, [{max_depth, 3}])),
+            {<<"message">>, <<"rfc822">>, _, _, _} = decode(RawDeep, [{max_depth, 4}])
+        end},
+        {"allows empty multipart at depth limit and top-level/omitted-encoding rfc822", fun() ->
+            EmptyAtLimit =
+                {<<"multipart">>, <<"mixed">>, [{<<"From">>, <<"sender@example.com">>}],
+                    #{content_type_params => [{<<"boundary">>, <<"empty">>}]}, []},
+            EncodedEmpty = encode(EmptyAtLimit, [{max_depth, 0}]),
+            ?assertMatch({<<"multipart">>, <<"mixed">>, _, _, []}, decode(EncodedEmpty, [{max_depth, 0}])),
+            TopRfc822 =
+                {<<"message">>, <<"rfc822">>, [{<<"From">>, <<"sender@example.com">>}], #{}, Leaf},
+            EncodedTop = encode(TopRfc822, [{max_depth, 1}]),
+            ?assertMatch({<<"message">>, <<"rfc822">>, _, _, _}, decode(EncodedTop, [{max_depth, 1}])),
+            ?assertError(max_depth_exceeded, encode(TopRfc822, [{max_depth, 0}])),
+            NestedRfc822 =
+                {<<"multipart">>, <<"mixed">>, [{<<"From">>, <<"sender@example.com">>}],
+                    #{content_type_params => [{<<"boundary">>, <<"nested">>}]}, [
+                        {<<"message">>, <<"rfc822">>, [], #{}, Leaf}
+                    ]},
+            EncodedNested = encode(NestedRfc822, [{max_depth, 2}]),
+            ?assertMatch({<<"multipart">>, <<"mixed">>, _, _, [_]}, decode(EncodedNested, [{max_depth, 2}])),
+            Utf8Leaf =
+                {<<"text">>, <<"plain">>, [], #{content_type_params => [{<<"charset">>, <<"utf-8">>}]},
+                    <<"Café"/utf8>>},
+            Rfc822Utf8 =
+                {<<"message">>, <<"rfc822">>, [{<<"From">>, <<"sender@example.com">>}], #{}, Utf8Leaf},
+            EncodedUtf8 = encode(Rfc822Utf8, [{max_depth, 1}]),
+            ?assertMatch(
+                {<<"message">>, <<"rfc822">>, _, _, {<<"text">>, <<"plain">>, _, _, <<"Café"/utf8>>}},
+                decode(EncodedUtf8, [{max_depth, 1}, {encoding, <<"utf-8">>}])
+            ),
+            InnerMulti =
+                {<<"multipart">>, <<"mixed">>, [], #{content_type_params => [{<<"boundary">>, <<"inner">>}]}, [Leaf]},
+            Rfc822Multi =
+                {<<"message">>, <<"rfc822">>, [{<<"From">>, <<"sender@example.com">>}], #{}, InnerMulti},
+            EncodedRfc822Multi = encode(Rfc822Multi, [{max_depth, 2}]),
+            ?assertMatch(
+                {<<"message">>, <<"rfc822">>, _, _, {<<"multipart">>, <<"mixed">>, _, _, [_]}},
+                decode(EncodedRfc822Multi, [{max_depth, 2}])
+            ),
+            ?assertError(
+                {invalid_transfer_encoding, <<"base64">>},
+                encode(
+                    {<<"message">>, <<"rfc822">>,
+                        [{<<"From">>, <<"sender@example.com">>}, {<<"Content-Transfer-Encoding">>, <<"base64">>}], #{},
+                        Leaf}
+                )
+            )
+        end}
+    ].
 
 -endif.
