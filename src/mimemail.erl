@@ -141,7 +141,8 @@
 -spec decode(Email :: binary()) -> mimetuple().
 %% @doc Decode a MIME email from a binary.
 decode(All) ->
-    decode(All, ?DEFAULT_OPTIONS).
+    {Headers, Body} = parse_headers(All),
+    decode(Headers, Body, ?DEFAULT_OPTIONS, 0).
 
 -spec decode(Email :: binary(), Options :: options()) -> mimetuple().
 %% @doc Decode with custom options
