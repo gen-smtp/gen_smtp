@@ -44,6 +44,14 @@
 ]).
 % 3 minutes
 -define(TIMEOUT, 180000).
+% The line that ends message data (RFC 5321 §4.1.1.4), with the
+% CRLF that ends the line before it.
+-define(DATA_END, <<"\r\n.\r\n">>).
+%% How long a client may stay quiet in a message that cannot end, before the
+%% session replies and closes the connection: after the message has been
+%% rejected (see discard_data/6), or after what looks like an end-of-data line
+%% with bare newlines (see quiet/7).
+-define(DATA_STALL_TIMEOUT, 5000).
 
 %% External API
 -export([start_link/3, start_link/4]).
@@ -56,7 +64,8 @@
     handle_cast/2,
     handle_info/2,
     terminate/2,
-    code_change/3
+    code_change/3,
+    format_status/1
 ]).
 -export_type([options/0, error_class/0, protocol_message/0]).
 
@@ -68,8 +77,6 @@
     to = [] :: [binary()],
     data = <<>> :: binary(),
     expectedsize = 0 :: pos_integer() | 0,
-    % {"username", "password"}
-    auth = {<<>>, <<>>} :: {binary(), binary()},
     flags = [] :: [smtputf8 | '8bitmime' | '7bit']
 }).
 
@@ -82,12 +89,24 @@
     extensions = [] :: [{string(), string()}],
     maxsize = ?DEFAULT_MAXSIZE :: pos_integer() | 'infinity',
     waitingauth = false :: 'false' | 'plain' | 'login' | 'cram-md5',
+    % What a SASL exchange keeps between its steps: the CRAM-MD5 challenge,
+    % or the AUTH LOGIN username once it has been received.
     authdata :: 'undefined' | binary(),
     readmessage = false :: boolean(),
     tls = false :: boolean(),
     callbackstate :: any(),
     protocol = smtp :: 'smtp' | 'lmtp',
-    options = [] :: [tuple()]
+    options = [] :: [tuple()],
+    % Set by a successful AUTH, for the rest of the session. The envelope
+    % cannot hold this: it is replaced after every transaction.
+    authenticated = false :: boolean(),
+    % Client bytes received after an end-of-data line and not yet handled
+    % (RFC 2920 pipelining). next_command/1 takes them one line at a time,
+    % before the socket is read again.
+    pending = <<>> :: binary(),
+    % The start of a line left at the end of those bytes. The rest of it is
+    % the next line read from the socket.
+    partial = <<>> :: binary()
 }).
 
 -type tls_opt() :: ssl:tls_server_option().
@@ -256,24 +275,32 @@ handle_cast(_Msg, State) ->
 %% @hidden
 -spec handle_info(Message :: any(), State :: #state{}) ->
     {'noreply', #state{}} | {'stop', any(), #state{}}.
-handle_info({receive_data, {error, size_exceeded}}, #state{readmessage = true} = State) ->
-    send(State, "552 Message too large\r\n"),
-    setopts(State, [{active, once}]),
-    State1 = handle_error(data_rejected, size_exceeded, State),
-    {noreply, State1#state{readmessage = false, envelope = #envelope{}}, ?TIMEOUT};
-handle_info({receive_data, {error, bare_newline}}, #state{readmessage = true} = State) ->
-    send(State, "451 Bare newline detected\r\n"),
-    setopts(State, [{active, once}]),
-    State1 = handle_error(data_rejected, bare_neline, State),
-    {noreply, State1#state{readmessage = false, envelope = #envelope{}}, ?TIMEOUT};
+%% The reader reports these rejections only once it has read and discarded
+%% the rest of the message (see discard_data/6), with the bytes that followed
+%% the end-of-data line. The reply is sent at the end of the message, and no
+%% part of the message is read as a command.
+%%
+%% If the client goes quiet before the end-of-data line instead (stalled),
+%% for example because it ends its lines, the last one included, with bare
+%% LFs, the reply is sent then and the connection is closed, so nothing the
+%% client sends after it is read as a command either.
+handle_info({receive_data, {error, Reason}, Rest}, #state{readmessage = true} = State) when
+    Reason =:= size_exceeded; Reason =:= bare_newline
+->
+    State1 = reject_data(Reason, State),
+    case Rest of
+        stalled ->
+            send(State1, "421 Error: timeout exceeded\r\n"),
+            {stop, normal, State1};
+        _ ->
+            end_data(Rest, State1)
+    end;
 handle_info({receive_data, {error, Other}}, #state{readmessage = true} = State) ->
     State1 = handle_error(data_receive_error, Other, State),
     {stop, {error_receiving_data, Other}, State1};
 handle_info(
     {receive_data, Body, Rest},
     #state{
-        socket = Socket,
-        transport = Transport,
         readmessage = true,
         envelope = Env,
         module = Module,
@@ -281,13 +308,6 @@ handle_info(
         maxsize = MaxSize
     } = State
 ) ->
-    % send the remainder of the data...
-    case Rest of
-        % no remaining data
-        <<>> -> ok;
-        _ -> self() ! {Transport:name(), Socket, Rest}
-    end,
-    setopts(State, [{packet, line}]),
     %% Unescape periods at start of line (rfc5321 4.5.2)
     Data = re:replace(Body, <<"^\\\.">>, <<>>, [global, multiline, {return, binary}]),
     #envelope{from = From, to = To} = Env,
@@ -297,58 +317,27 @@ handle_info(
                 From, To, Data, OldCallbackState
             ),
             report_recipient(ResponseType, Value, State),
-            setopts(State, [{active, once}]),
-            {noreply,
-                State#state{
-                    readmessage = false,
-                    envelope = #envelope{},
-                    callbackstate = CallbackState
-                },
-                ?TIMEOUT};
+            end_data(Rest, State#state{callbackstate = CallbackState});
         false ->
             send(State, "552 Message too large\r\n"),
-            setopts(State, [{active, once}]),
             % might not even be able to get here anymore...
-            {noreply, State#state{readmessage = false, envelope = #envelope{}}, ?TIMEOUT}
+            end_data(Rest, State)
     end;
-handle_info(
-    {SocketType, Socket, Packet},
-    #state{socket = Socket, transport = Transport, waitingauth = false} = State
-) when
+%% The rest of a line whose start came after an end-of-data line.
+handle_info({SocketType, Socket, Packet}, #state{socket = Socket, partial = Partial} = State) when
+    (SocketType =:= tcp orelse SocketType =:= ssl), Partial =/= <<>>
+->
+    handle_info({SocketType, Socket, <<Partial/binary, Packet/binary>>}, State#state{partial = <<>>});
+%% A line from the client. One that carries credentials (an AUTH command or a
+%% SASL response) is handled so that a crash, in this module or in the
+%% callback module, cannot write them to the log: see guard_credentials/2.
+handle_info({SocketType, Socket, Packet} = Info, #state{socket = Socket} = State) when
     SocketType =:= tcp; SocketType =:= ssl
 ->
-    case handle_request(parse_request(Packet), State) of
-        {ok, #state{options = Options, readmessage = true, maxsize = MaxSize} = NewState} ->
-            Session = self(),
-            Size = 0,
-            setopts(NewState, [{packet, raw}]),
-            %% TODO: change to receive asynchronously in the same process
-            spawn_opt(
-                fun() ->
-                    receive_data([], Transport, Socket, 0, Size, MaxSize, Session, Options)
-                end,
-                [link, {fullsweep_after, 0}]
-            ),
-            {noreply, NewState, ?TIMEOUT};
-        {ok, NewState} ->
-            setopts(NewState, [{active, once}]),
-            {noreply, NewState, ?TIMEOUT};
-        {stop, Reason, NewState} ->
-            {stop, Reason, NewState}
+    case carries_credentials(Packet, State) of
+        true -> guard_credentials(fun() -> handle_packet(Info, State) end, State);
+        false -> handle_packet(Info, State)
     end;
-handle_info({SocketType, Socket, Packet}, #state{socket = Socket} = State) when
-    SocketType =:= tcp; SocketType =:= ssl
-->
-    %% We are in SASL state RFC-4954
-    Request = binstr:strip(
-        binstr:strip(binstr:strip(binstr:strip(Packet, right, $\n), right, $\r), right, $\s),
-        left,
-        $\s
-    ),
-    ?LOG_DEBUG("Got SASL request ~p", [Request], ?LOGGER_META),
-    {ok, NewState} = handle_sasl(base64:decode(Request), State),
-    setopts(NewState, [{active, once}]),
-    {noreply, NewState, ?TIMEOUT};
 handle_info({Kind, _Socket}, State) when
     Kind == tcp_closed;
     Kind == ssl_closed
@@ -382,6 +371,49 @@ handle_info(Info, #state{module = Module, callbackstate = OldCallbackState} = St
             {noreply, State, ?TIMEOUT}
     end.
 
+%% A line from the client.
+handle_packet(
+    {SocketType, Socket, Packet},
+    #state{socket = Socket, transport = Transport, waitingauth = false} = State
+) when
+    SocketType =:= tcp; SocketType =:= ssl
+->
+    case handle_request(parse_request(Packet), State) of
+        {ok,
+            #state{options = Options, readmessage = true, maxsize = MaxSize, pending = Pending} =
+                NewState} ->
+            Session = self(),
+            Size = 0,
+            setopts(NewState, [{packet, raw}]),
+            %% TODO: change to receive asynchronously in the same process
+            %% Bytes already received after the DATA line are the start of
+            %% the message, ahead of what is still on the socket.
+            spawn_opt(
+                fun() ->
+                    receive_data_start(Pending, Transport, Socket, Size, MaxSize, Session, Options)
+                end,
+                [link, {fullsweep_after, 0}]
+            ),
+            {noreply, NewState#state{pending = <<>>}, ?TIMEOUT};
+        {ok, NewState} ->
+            {noreply, next_command(NewState), ?TIMEOUT};
+        {stop, Reason, NewState} ->
+            {stop, Reason, NewState}
+    end;
+handle_packet({SocketType, Socket, Packet}, #state{socket = Socket} = State) when
+    SocketType =:= tcp; SocketType =:= ssl
+->
+    %% We are in SASL state RFC-4954
+    Request = binstr:strip(
+        binstr:strip(binstr:strip(binstr:strip(Packet, right, $\n), right, $\r), right, $\s),
+        left,
+        $\s
+    ),
+    %% The response itself is not logged: it holds credentials.
+    ?LOG_DEBUG("Got SASL response", ?LOGGER_META),
+    {ok, NewState} = sasl_response(Request, State),
+    {noreply, next_command(NewState), ?TIMEOUT}.
+
 %% @hidden
 -spec terminate(Reason :: any(), State :: #state{}) -> 'ok'.
 terminate(Reason, #state{
@@ -392,6 +424,25 @@ terminate(Reason, #state{
 }) ->
     ok = Transport:close(Socket),
     Module:terminate(Reason, CallbackState).
+
+%% @hidden
+%% A crash report prints the last message the session received and its
+%% state. A line that carries credentials is left out of the message, and
+%% the client bytes not yet handled (pipelined, which can be SASL responses)
+%% are left out of the state.
+format_status(#{state := #state{socket = Socket, partial = Partial} = State} = Status) ->
+    Reported = Status#{state := State#state{pending = <<>>, partial = <<>>}},
+    case Status of
+        #{message := {SocketType, Socket, Packet}} when SocketType =:= tcp; SocketType =:= ssl ->
+            case carries_credentials(<<Partial/binary, Packet/binary>>, State) of
+                true -> Reported#{message := {SocketType, Socket, redacted}};
+                false -> Reported
+            end;
+        _ ->
+            Reported
+    end;
+format_status(Status) ->
+    Status.
 
 %% @hidden
 -spec code_change(OldVsn :: any(), State :: #state{}, Extra :: any()) -> {'ok', #state{}}.
@@ -418,12 +469,16 @@ parse_request(Packet) ->
     ),
     case binstr:strchr(Request, $\s) of
         0 ->
-            ?LOG_DEBUG("got a ~s request", [Request], ?LOGGER_META),
+            ?LOG_DEBUG("got a ~s request", [loggable_verb(Request)], ?LOGGER_META),
             {binstr:to_upper(Request), <<>>};
         Index ->
             Verb = binstr:substr(Request, 1, Index - 1),
             Parameters = binstr:strip(binstr:substr(Request, Index + 1), left, $\s),
-            ?LOG_DEBUG("got a ~s request with parameters ~s", [Verb, Parameters], ?LOGGER_META),
+            ?LOG_DEBUG(
+                "got a ~s request with parameters ~s",
+                [loggable_verb(Verb), loggable_parameters(Verb, Parameters)],
+                ?LOGGER_META
+            ),
             {binstr:to_upper(Verb), Parameters}
     end.
 
@@ -521,9 +576,23 @@ handle_request({<<"AUTH">> = C, _Args}, #state{envelope = undefined, protocol = 
     send(State, ["503 Error: send ", lhlo_if_lmtp(Protocol, "EHLO"), " first\r\n"]),
     State1 = handle_error(out_of_order, C, State),
     {ok, State1};
+%% RFC 4954 §4: after a successful AUTH, a further AUTH MUST be rejected
+%% with 503. So must an AUTH during a mail transaction.
+handle_request(
+    {<<"AUTH">> = C, _Args},
+    #state{authenticated = Authenticated, envelope = #envelope{from = From}} = State
+) when Authenticated; From =/= undefined ->
+    Reason =
+        case Authenticated of
+            true -> "already authenticated";
+            false -> "AUTH not permitted during a mail transaction"
+        end,
+    send(State, ["503 5.5.1 Error: ", Reason, "\r\n"]),
+    State1 = handle_error(out_of_order, C, State),
+    {ok, State1};
 handle_request(
     {<<"AUTH">>, Args},
-    #state{extensions = Extensions, envelope = Envelope, options = Options} = State
+    #state{extensions = Extensions, options = Options} = State
 ) ->
     case binstr:strchr(Args, $\s) of
         0 ->
@@ -550,30 +619,24 @@ handle_request(
                     {ok, State};
                 true ->
                     case binstr:to_upper(AuthType) of
+                        <<"LOGIN">> when Parameters =/= false ->
+                            % The initial response is the username, handled
+                            % like a response to "334 Username:".
+                            sasl_response(Parameters, State#state{
+                                waitingauth = 'login',
+                                authdata = undefined
+                            });
                         <<"LOGIN">> ->
                             % smtp_socket:send(Socket, "334 " ++ base64:encode_to_string("Username:")),
                             send(State, "334 VXNlcm5hbWU6\r\n"),
-                            {ok, State#state{
-                                waitingauth = 'login',
-                                envelope = Envelope#envelope{auth = {<<>>, <<>>}}
-                            }};
+                            {ok, State#state{waitingauth = 'login', authdata = undefined}};
                         <<"PLAIN">> when Parameters =/= false ->
-                            % TODO - duplicated below in handle_request waitingauth PLAIN
-                            case binstr:split(base64:decode(Parameters), <<0>>) of
-                                [_Identity, Username, Password] ->
-                                    try_auth('plain', Username, Password, State);
-                                [Username, Password] ->
-                                    try_auth('plain', Username, Password, State);
-                                _ ->
-                                    % TODO error
-                                    {ok, State}
-                            end;
+                            % The initial response is handled like a
+                            % response to "334".
+                            sasl_response(Parameters, State#state{waitingauth = 'plain'});
                         <<"PLAIN">> ->
                             send(State, "334\r\n"),
-                            {ok, State#state{
-                                waitingauth = 'plain',
-                                envelope = Envelope#envelope{auth = {<<>>, <<>>}}
-                            }};
+                            {ok, State#state{waitingauth = 'plain'}};
                         <<"CRAM-MD5">> ->
                             % ensure crypto is started, we're gonna need it
                             application:ensure_started(crypto),
@@ -581,8 +644,7 @@ handle_request(
                             send(State, ["334 ", String, "\r\n"]),
                             {ok, State#state{
                                 waitingauth = 'cram-md5',
-                                authdata = base64:decode(String),
-                                envelope = Envelope#envelope{auth = {<<>>, <<>>}}
+                                authdata = base64:decode(String)
                             }}
                         %"DIGEST-MD5" -> % TODO finish this? (see rfc 2831)
                         %crypto:start(), % ensure crypto is started, we're gonna need it
@@ -902,6 +964,14 @@ handle_request(
                         waitingauth = false,
                         readmessage = false,
                         tls = true,
+                        % RFC 3207 §4.2: the server MUST discard what it
+                        % learned from the client before the handshake.
+                        authenticated = false,
+                        % RFC 3207 §4.2: nothing received before the
+                        % handshake carries over into the TLS session, so no
+                        % pipelined plaintext command runs (CVE-2011-0411).
+                        pending = <<>>,
+                        partial = <<>>,
                         callbackstate = Module:handle_STARTTLS(OldCallbackState)
                     }};
                 {error, Reason} ->
@@ -937,46 +1007,61 @@ handle_request({Verb, Args}, #state{module = Module, callbackstate = OldCallback
 
 %% @doc handle SASL client response to `334' challenge - RFC-4954
 % the client sends a response to auth-cram-md5
-handle_sasl(
-    UserDigest,
-    #state{waitingauth = 'cram-md5', envelope = #envelope{auth = {<<>>, <<>>}}, authdata = AuthData} =
-        State
-) ->
+handle_sasl(UserDigest, #state{waitingauth = 'cram-md5', authdata = AuthData} = State) ->
     case binstr:split(UserDigest, <<" ">>) of
         [Username, Digest] ->
             try_auth('cram-md5', Username, {Digest, AuthData}, State#state{authdata = undefined});
         _ ->
-            % TODO error
-            {ok, State#state{waitingauth = false, authdata = undefined}}
+            reject_sasl("501 5.5.2 Malformed authentication response", State)
     end;
 % the client sends a \0username\0password response to auth-plain
-handle_sasl(
-    UserPass, #state{waitingauth = 'plain', envelope = #envelope{auth = {<<>>, <<>>}}} = State
-) ->
+handle_sasl(UserPass, #state{waitingauth = 'plain'} = State) ->
     case binstr:split(UserPass, <<0>>) of
         [_Identity, Username, Password] ->
             try_auth('plain', Username, Password, State);
         [Username, Password] ->
             try_auth('plain', Username, Password, State);
         _ ->
-            % TODO error
-            {ok, State#state{waitingauth = false}}
+            reject_sasl("501 5.5.2 Malformed authentication response", State)
     end;
-% the client sends a username response to auth-login
-handle_sasl(
-    Username, #state{waitingauth = 'login', envelope = #envelope{auth = {<<>>, <<>>}}} = State
-) ->
-    Envelope = State#state.envelope,
+% the client sends a username response to auth-login (or its initial response)
+handle_sasl(Username, #state{waitingauth = 'login', authdata = undefined} = State) ->
     % smtp_socket:send(Socket, "334 " ++ base64:encode_to_string("Password:")),
     send(State, "334 UGFzc3dvcmQ6\r\n"),
-    % store the provided username in envelope.auth
-    NewState = State#state{envelope = Envelope#envelope{auth = {Username, <<>>}}},
-    {ok, NewState};
+    % keep the username, which can be empty, until the password comes
+    {ok, State#state{authdata = Username}};
 % the client sends a password response to auth-login
-handle_sasl(
-    Password, #state{waitingauth = 'login', envelope = #envelope{auth = {Username, <<>>}}} = State
-) ->
-    try_auth('login', Username, Password, State).
+handle_sasl(Password, #state{waitingauth = 'login', authdata = Username} = State) ->
+    try_auth('login', Username, Password, State#state{authdata = undefined}).
+
+%% RFC 4954 §4: a client's base64 SASL response, sent on the AUTH line (an
+%% initial response) or after a "334" challenge. "*" cancels the exchange,
+%% and a response that is not base64 is rejected; both get 501. "=" is an
+%% empty initial response.
+sasl_response(<<"*">>, State) ->
+    reject_sasl("501 5.0.0 Authentication cancelled", State);
+sasl_response(<<"=">>, State) ->
+    handle_sasl(<<>>, State);
+sasl_response(Base64, State) ->
+    try base64:decode(Base64) of
+        Response -> handle_sasl(Response, State)
+    catch
+        error:_ -> reject_sasl("501 5.5.2 Cannot decode response", State)
+    end.
+
+%% Ends a SASL exchange with Reply, without authenticating.
+reject_sasl(Reply, State) ->
+    send(State, [Reply, "\r\n"]),
+    {ok, State#state{waitingauth = false, authdata = undefined}}.
+
+%% Replies to a message rejected while it was received, and reports it to the
+%% callback module.
+reject_data(size_exceeded, State) ->
+    send(State, "552 Message too large\r\n"),
+    handle_error(data_rejected, size_exceeded, State);
+reject_data(bare_newline, State) ->
+    send(State, "451 Bare newline detected\r\n"),
+    handle_error(data_rejected, bare_neline, State).
 
 -spec handle_error(error_class(), any(), #state{}) -> #state{}.
 handle_error(Kind, Details, #state{module = Module, callbackstate = OldCallbackState} = State) ->
@@ -1117,19 +1202,18 @@ try_auth(
     AuthType,
     Username,
     Credential,
-    #state{module = Module, envelope = Envelope, callbackstate = OldCallbackState} = State
+    #state{module = Module, callbackstate = OldCallbackState} = State
 ) ->
     % clear out waiting auth
-    NewState = State#state{waitingauth = false, envelope = Envelope#envelope{auth = {<<>>, <<>>}}},
+    NewState = State#state{waitingauth = false},
     case erlang:function_exported(Module, handle_AUTH, 4) of
         true ->
             case Module:handle_AUTH(AuthType, Username, Credential, OldCallbackState) of
                 {ok, CallbackState} ->
                     send(State, "235 Authentication successful.\r\n"),
-                    {ok, NewState#state{
-                        callbackstate = CallbackState,
-                        envelope = Envelope#envelope{auth = {Username, Credential}}
-                    }};
+                    %% The credentials are not kept: nothing reads them
+                    %% after this, and the state is printed in a crash report.
+                    {ok, NewState#state{callbackstate = CallbackState, authenticated = true}};
                 _Other ->
                     send(State, "535 Authentication failed.\r\n"),
                     {ok, NewState}
@@ -1149,119 +1233,27 @@ try_auth(
 %binary_to_list(base64:encode(lists:flatten(A ++ B))).
 
 %% @doc a tight loop to receive the message body
-receive_data(_Acc, _Transport, _Socket, _, Size, MaxSize, Session, _Options) when
+%% The reader starts with the bytes already received after the DATA line, if
+%% any (pipelined, see next_command/1).
+receive_data_start(<<>>, Transport, Socket, Size, MaxSize, Session, Options) ->
+    receive_data([], Transport, Socket, 0, Size, MaxSize, Session, Options);
+receive_data_start(Pending, Transport, Socket, Size, MaxSize, Session, Options) ->
+    got_data(Pending, [], Transport, Socket, 0, Size, MaxSize, Session, Options).
+
+receive_data(Acc, Transport, Socket, _, Size, MaxSize, Session, _Options) when
     MaxSize =/= 'infinity', Size > MaxSize
 ->
     ?LOG_INFO("SMTP message body size ~B exceeded maximum allowed ~B", [Size, MaxSize], ?LOGGER_META),
-    Session ! {receive_data, {error, size_exceeded}};
+    discard_data(data_tail(Acc), <<>>, Transport, Socket, Session, size_exceeded);
 receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) ->
     case Transport:recv(Socket, RecvSize, 1000) of
-        {ok, Packet} when Acc =:= [] ->
-            case
-                check_bare_crlf(
-                    Packet, <<>>, proplists:get_value(allow_bare_newlines, Options, false), 0
-                )
-            of
-                error ->
-                    Session ! {receive_data, {error, bare_newline}};
-                FixedPacket ->
-                    case binstr:strpos(FixedPacket, <<"\r\n.\r\n">>) of
-                        0 ->
-                            ?LOG_DEBUG(
-                                "received ~B bytes; size is now ~p",
-                                [
-                                    RecvSize, Size + size(Packet)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            ?LOG_DEBUG("memory usage: ~p", [erlang:process_info(self(), memory)], ?LOGGER_META),
-                            receive_data(
-                                [FixedPacket | Acc],
-                                Transport,
-                                Socket,
-                                RecvSize,
-                                Size + byte_size(FixedPacket),
-                                MaxSize,
-                                Session,
-                                Options
-                            );
-                        Index ->
-                            String = binstr:substr(FixedPacket, 1, Index - 1),
-                            Rest = binstr:substr(FixedPacket, Index + 5),
-                            ?LOG_DEBUG(
-                                "memory usage before flattening: ~p",
-                                [
-                                    erlang:process_info(self(), memory)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            Result = list_to_binary(lists:reverse([String | Acc])),
-                            ?LOG_DEBUG(
-                                "memory usage after flattening: ~p",
-                                [
-                                    erlang:process_info(self(), memory)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            Session ! {receive_data, Result, Rest}
-                    end
-            end;
         {ok, Packet} ->
-            [Last | _] = Acc,
-            case
-                check_bare_crlf(
-                    Packet, Last, proplists:get_value(allow_bare_newlines, Options, false), 0
-                )
-            of
-                error ->
-                    Session ! {receive_data, {error, bare_newline}};
-                FixedPacket ->
-                    case binstr:strpos(FixedPacket, <<"\r\n.\r\n">>) of
-                        0 ->
-                            ?LOG_DEBUG(
-                                "received ~B bytes; size is now ~p",
-                                [
-                                    RecvSize, Size + size(Packet)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            ?LOG_DEBUG("memory usage: ~p", [erlang:process_info(self(), memory)], ?LOGGER_META),
-                            receive_data(
-                                [FixedPacket | Acc],
-                                Transport,
-                                Socket,
-                                RecvSize,
-                                Size + byte_size(FixedPacket),
-                                MaxSize,
-                                Session,
-                                Options
-                            );
-                        Index ->
-                            String = binstr:substr(FixedPacket, 1, Index - 1),
-                            Rest = binstr:substr(FixedPacket, Index + 5),
-                            ?LOG_DEBUG(
-                                "memory usage before flattening: ~p",
-                                [
-                                    erlang:process_info(self(), memory)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            Result = list_to_binary(lists:reverse([String | Acc])),
-                            ?LOG_DEBUG(
-                                "memory usage after flattening: ~p",
-                                [
-                                    erlang:process_info(self(), memory)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            Session ! {receive_data, Result, Rest}
-                    end
-            end;
+            got_data(Packet, Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options);
         {error, timeout} when RecvSize =:= 0, length(Acc) > 1 ->
             % check that we didn't accidentally receive a \r\n.\r\n split across 2 receives
             [A, B | Acc2] = Acc,
             Packet = list_to_binary([B, A]),
-            case binstr:strpos(Packet, <<"\r\n.\r\n">>) of
+            case binstr:strpos(Packet, ?DATA_END) of
                 0 ->
                     % uh-oh
                     ?LOG_DEBUG(
@@ -1272,33 +1264,171 @@ receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) 
                         ?LOGGER_META
                     ),
                     % eventually we'll either get data or a different error, just keep retrying
-                    receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
+                    quiet(Acc, Transport, Socket, Size, MaxSize, Session, Options);
                 Index ->
-                    String = binstr:substr(Packet, 1, Index - 1),
-                    Rest = binstr:substr(Packet, Index + 5),
-                    ?LOG_DEBUG(
-                        "memory usage before flattening: ~p",
-                        [
-                            erlang:process_info(self(), memory)
-                        ],
-                        ?LOGGER_META
-                    ),
-                    Result = list_to_binary(lists:reverse([String | Acc2])),
-                    ?LOG_DEBUG(
-                        "memory usage after flattening: ~p",
-                        [
-                            erlang:process_info(self(), memory)
-                        ],
-                        ?LOGGER_META
-                    ),
-                    Session ! {receive_data, Result, Rest}
+                    end_of_data(Packet, Index, Acc2, Session, Options)
             end;
         {error, timeout} ->
-            receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
+            quiet(Acc, Transport, Socket, Size, MaxSize, Session, Options);
         {error, Reason} ->
             ?LOG_WARNING("SMTP receive error: ~p", [Reason], ?LOGGER_META),
             Session ! {receive_data, {error, Reason}}
     end.
+
+%% The client has sent nothing for a second, and its message has not ended.
+%% If the data so far ends with a line holding only a dot, with bare newlines
+%% around it (<LF>.<LF>), the client may take that for the end of its message
+%% and wait for the reply: only <CRLF>.<CRLF> ends a message. If it stays
+%% quiet, the message is rejected for its bare newlines, and the session
+%% closes the connection. The message is never taken to end there: a client
+%% that pauses after <LF>.<LF> and goes on could then smuggle commands.
+quiet(Acc, Transport, Socket, Size, MaxSize, Session, Options) ->
+    case bare_end_of_data(tail_bytes(Acc, byte_size(?DATA_END))) of
+        false ->
+            receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
+        true ->
+            case Transport:recv(Socket, 0, ?DATA_STALL_TIMEOUT) of
+                {ok, Packet} ->
+                    got_data(Packet, Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
+                {error, timeout} ->
+                    Session ! {receive_data, {error, bare_newline}, stalled};
+                {error, Reason} ->
+                    ?LOG_WARNING("SMTP receive error: ~p", [Reason], ?LOGGER_META),
+                    Session ! {receive_data, {error, Reason}}
+            end
+    end.
+
+%% Whether Tail, the end of a message's data, is a line holding only a dot
+%% with bare newlines around it: <LF>.<LF>, <CR>.<CR>, <CRLF>.<LF> and the
+%% like. <CRLF>.<CR> can be the start of <CRLF>.<CRLF>.
+bare_end_of_data(Tail) ->
+    case re:run(Tail, "(\r\n|\r|\n)\\.(\r\n|\r|\n)\\z", [{capture, all_but_first, binary}]) of
+        {match, [<<"\r\n">>, <<"\r\n">>]} -> false;
+        {match, [<<"\r\n">>, <<"\r">>]} -> false;
+        {match, _} -> true;
+        nomatch -> false
+    end.
+
+%% The last N bytes of the data in Acc (latest packet first), or all of it.
+tail_bytes(Acc, N) ->
+    tail_bytes(Acc, N, <<>>).
+
+tail_bytes([], _N, Tail) ->
+    Tail;
+tail_bytes([Packet | Acc], N, Tail) ->
+    Bin = <<Packet/binary, Tail/binary>>,
+    case byte_size(Bin) >= N of
+        true -> binary:part(Bin, byte_size(Bin) - N, N);
+        false -> tail_bytes(Acc, N, Bin)
+    end.
+
+%% After a rejection (bare newline, size), reads and discards the rest of the
+%% message up to the end-of-data line, then reports the rejection with the
+%% bytes that followed that line. Prev is the end of the data before Packet,
+%% so that an end-of-data line split across two reads is found. A client that
+%% goes quiet before that line, such as one that ends it with bare LFs
+%% (<LF>.<LF>), is reported as stalled.
+discard_data(Prev, Packet, Transport, Socket, Session, Reason) ->
+    Bin = <<Prev/binary, Packet/binary>>,
+    case binary:match(Bin, ?DATA_END) of
+        {Pos, Len} ->
+            Rest = binary:part(Bin, Pos + Len, byte_size(Bin) - Pos - Len),
+            Session ! {receive_data, {error, Reason}, Rest};
+        nomatch ->
+            case Transport:recv(Socket, 0, ?DATA_STALL_TIMEOUT) of
+                {ok, More} ->
+                    discard_data(last_bytes(Bin), More, Transport, Socket, Session, Reason);
+                {error, timeout} ->
+                    Session ! {receive_data, {error, Reason}, stalled};
+                {error, Error} ->
+                    ?LOG_WARNING("SMTP receive error: ~p", [Error], ?LOGGER_META),
+                    Session ! {receive_data, {error, Error}}
+            end
+    end.
+
+data_tail([]) -> <<>>;
+data_tail([Last | _]) -> last_bytes(Last).
+
+%% The end of Bin that can hold the start of an end-of-data line split
+%% across two reads.
+last_bytes(Bin) ->
+    Keep = min(byte_size(Bin), byte_size(?DATA_END) - 1),
+    binary:part(Bin, byte_size(Bin) - Keep, Keep).
+
+%% One received packet of the message, the first one included (no previous
+%% packet). Acc holds the packets received before it, as received, latest
+%% first.
+%%
+%% Only <CRLF>.<CRLF>, as received, ends the message, whatever
+%% allow_bare_newlines says. With fix or strip, bare CRs and LFs are fixed or
+%% stripped once the whole message is read (see bare_newlines/2). Doing it
+%% first would let <LF>.<LF> (fix) or <CRLF><LF>.<CRLF> (strip) end the
+%% message, and the session would run what follows as commands: the
+%% receiving half of SMTP smuggling.
+got_data(Packet, Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) ->
+    Index = binstr:strpos(Packet, ?DATA_END),
+    %% The message data in Packet, with the CRLF that ends its last line.
+    Data =
+        case Index of
+            0 -> Packet;
+            _ -> binstr:substr(Packet, 1, Index + 1)
+        end,
+    Reject =
+        proplists:get_value(allow_bare_newlines, Options, false) =:= false andalso
+            has_bare_newline(Data, prev_packet(Acc)),
+    case Reject of
+        true ->
+            discard_data(data_tail(Acc), Packet, Transport, Socket, Session, bare_newline);
+        false when Index =:= 0 ->
+            ?LOG_DEBUG(
+                "received ~B bytes; size is now ~p",
+                [
+                    RecvSize, Size + size(Packet)
+                ],
+                ?LOGGER_META
+            ),
+            ?LOG_DEBUG("memory usage: ~p", [erlang:process_info(self(), memory)], ?LOGGER_META),
+            receive_data(
+                [Packet | Acc],
+                Transport,
+                Socket,
+                RecvSize,
+                Size + byte_size(Packet),
+                MaxSize,
+                Session,
+                Options
+            );
+        false ->
+            end_of_data(Packet, Index, Acc, Session, Options)
+    end.
+
+prev_packet([]) -> <<>>;
+prev_packet([Last | _]) -> Last.
+
+%% The end-of-data line starts at Index in Packet; Acc holds the message data
+%% received before Packet, latest first.
+end_of_data(Packet, Index, Acc, Session, Options) ->
+    String = binstr:substr(Packet, 1, Index - 1),
+    Rest = binstr:substr(Packet, Index + byte_size(?DATA_END)),
+    ?LOG_DEBUG(
+        "memory usage before flattening: ~p",
+        [
+            erlang:process_info(self(), memory)
+        ],
+        ?LOGGER_META
+    ),
+    Result = bare_newlines(
+        proplists:get_value(allow_bare_newlines, Options, false),
+        list_to_binary(lists:reverse([String | Acc]))
+    ),
+    ?LOG_DEBUG(
+        "memory usage after flattening: ~p",
+        [
+            erlang:process_info(self(), memory)
+        ],
+        ?LOGGER_META
+    ),
+    Session ! {receive_data, Result, Rest}.
 
 check_for_bare_crlf(Bin, Offset) ->
     case
@@ -1312,59 +1442,42 @@ check_for_bare_crlf(Bin, Offset) ->
         _ -> false
     end.
 
-fix_bare_crlf(Bin, Offset) ->
-    Options = [{offset, Offset}, {return, binary}, global],
+%% A message read to its end, with its bare CRs and LFs fixed (made CRLF) or
+%% stripped as allow_bare_newlines says.
+bare_newlines(fix, Data) -> fix_bare_crlf(Data);
+bare_newlines(strip, Data) -> strip_bare_crlf(Data);
+bare_newlines(_, Data) -> Data.
+
+fix_bare_crlf(Bin) ->
+    Options = [{return, binary}, global],
     re:replace(re:replace(Bin, "(?<!\r)\n", "\r\n", Options), "\r(?!\n)", "\r\n", Options).
 
-strip_bare_crlf(Bin, Offset) ->
-    Options = [{offset, Offset}, {return, binary}, global],
+strip_bare_crlf(Bin) ->
+    Options = [{return, binary}, global],
     re:replace(re:replace(Bin, "(?<!\r)\n", "", Options), "\r(?!\n)", "", Options).
 
-check_bare_crlf(Binary, _, ignore, _) ->
-    Binary;
-check_bare_crlf(<<$\n, _Rest/binary>> = Bin, Prev, Op, 0 = _Offset) when byte_size(Prev) > 0 ->
-    % check if last character of previous was a CR
-    Lastchar = binstr:substr(Prev, -1),
-    case Lastchar of
-        <<"\r">> ->
-            % okay, check again for the rest
-            check_bare_crlf(Bin, <<>>, Op, 1);
-        % not fixing or ignoring them
-        _ when Op == false ->
-            error;
-        _ ->
-            % no dice
-            check_bare_crlf(Bin, <<>>, Op, 0)
-    end;
-check_bare_crlf(Binary, _Prev, Op, Offset) ->
-    Last = binstr:substr(Binary, -1),
-    % is the last character a CR?
-    case Last of
-        <<"\r">> ->
-            % okay, the last character is a CR, we have to assume the next packet contains the corresponding LF
-            NewBin = binstr:substr(Binary, 1, byte_size(Binary) - 1),
-            case check_for_bare_crlf(NewBin, Offset) of
-                true when Op == fix ->
-                    list_to_binary([fix_bare_crlf(NewBin, Offset), "\r"]);
-                true when Op == strip ->
-                    list_to_binary([strip_bare_crlf(NewBin, Offset), "\r"]);
-                true ->
-                    error;
-                false ->
-                    Binary
-            end;
-        _ ->
-            case check_for_bare_crlf(Binary, Offset) of
-                true when Op == fix ->
-                    fix_bare_crlf(Binary, Offset);
-                true when Op == strip ->
-                    strip_bare_crlf(Binary, Offset);
-                true ->
-                    error;
-                false ->
-                    Binary
-            end
-    end.
+%% Whether Data, received after Prev, holds a bare CR or LF. An LF at the
+%% start of Data ends a CRLF when Prev ends with a CR, and a CR at the end of
+%% Data is taken to start a CRLF whose LF comes in the next read.
+has_bare_newline(<<>>, _Prev) ->
+    false;
+has_bare_newline(Data, Prev) ->
+    Offset =
+        case Data of
+            <<$\n, _/binary>> when byte_size(Prev) > 0 ->
+                case binary:last(Prev) of
+                    $\r -> 1;
+                    _ -> 0
+                end;
+            _ ->
+                0
+        end,
+    Checked =
+        case binary:last(Data) of
+            $\r -> binary:part(Data, 0, byte_size(Data) - 1);
+            _ -> Data
+        end,
+    check_for_bare_crlf(Checked, Offset).
 
 try_send(#state{transport = Transport, socket = Sock}, Data) ->
     Transport:send(Sock, Data),
@@ -1386,6 +1499,103 @@ setopts(#state{transport = Transport, socket = Sock} = St, Opts) ->
         {error, Err} ->
             St1 = handle_error(setopts_error, Err, St),
             throw({stop, {setopts_error, Err}, St1})
+    end.
+
+%% RFC 2920: the next command comes from the pending bytes (received after
+%% an end-of-data line) while they hold a whole line. Each line is sent to
+%% this process as if it came from the socket, which stays passive until
+%% the last one is handled, so no socket message can arrive in between.
+%% Then the socket is read again. A partial last line is kept in
+%% #state.partial and completed by the next line from the socket, without
+%% blocking the session meanwhile.
+next_command(#state{pending = Pending, transport = Transport, socket = Socket} = State) ->
+    case binary:split(Pending, <<"\n">>) of
+        [Line, Rest] ->
+            self() ! {Transport:name(), Socket, <<Line/binary, "\n">>},
+            State#state{pending = Rest};
+        [Partial] ->
+            setopts(State, [{active, once}]),
+            State#state{pending = <<>>, partial = Partial}
+    end.
+
+%% A message has been read to its end. Ends the transaction and goes on with
+%% the bytes that followed the end-of-data line, one line at a time.
+end_data(Rest, State) ->
+    setopts(State, [{packet, line}]),
+    State1 = State#state{readmessage = false, envelope = #envelope{}, pending = Rest},
+    {noreply, next_command(State1), ?TIMEOUT}.
+
+%% Whether a line from the client carries credentials: a SASL response, or
+%% an AUTH command, whose parameters can hold an initial response.
+carries_credentials(_Packet, #state{waitingauth = Waiting}) when Waiting =/= false ->
+    true;
+carries_credentials(Packet, _State) ->
+    case binstr:strip(Packet, left, $\s) of
+        <<Verb:4/binary, _/binary>> -> binstr:to_upper(Verb) =:= <<"AUTH">>;
+        _ -> false
+    end.
+
+%% Runs Fun, which handles a line that carries credentials. If it crashes,
+%% its exit reason can hold them (in an exception message, an exit reason, or
+%% the arguments of a call in the stack), and both the crash report and
+%% ranch's error report print the exit reason. The session instead stops with
+%% the class and type of the exception, and the stack with the arity of each
+%% call in place of its arguments. This module's own throws, {stop, Reason,
+%% #state{}} (see send/2 and setopts/2), are gen_server returns and pass
+%% through. Any other throw, such as a callback's, is handled like an error:
+%% gen_server would stop with it as a bad return value.
+guard_credentials(Fun, State) ->
+    try
+        Fun()
+    catch
+        throw:{stop, _Reason, #state{}} = Return ->
+            Return;
+        Class:Reason:Stack ->
+            {stop, {{Class, error_type(Reason)}, lists:map(fun without_args/1, Stack)}, State}
+    end.
+
+error_type(#{'__exception__' := true, '__struct__' := Exception}) -> Exception;
+error_type(Reason) when is_atom(Reason) -> Reason;
+error_type(Reason) when is_tuple(Reason), is_atom(element(1, Reason)) -> element(1, Reason);
+error_type(_Reason) -> redacted.
+
+without_args({Module, Function, Args, Location}) when is_list(Args) ->
+    {Module, Function, length(Args), Location};
+without_args(Frame) ->
+    Frame.
+
+%% A line that is not an SMTP command is not logged: it can be a SASL
+%% response sent without waiting for its 334, after the AUTH was rejected.
+loggable_verb(Verb) ->
+    case
+        lists:member(binstr:to_upper(Verb), [
+            <<"HELO">>,
+            <<"EHLO">>,
+            <<"LHLO">>,
+            <<"AUTH">>,
+            <<"STARTTLS">>,
+            <<"MAIL">>,
+            <<"RCPT">>,
+            <<"DATA">>,
+            <<"BDAT">>,
+            <<"RSET">>,
+            <<"VRFY">>,
+            <<"EXPN">>,
+            <<"HELP">>,
+            <<"NOOP">>,
+            <<"QUIT">>,
+            <<"ETRN">>
+        ])
+    of
+        true -> Verb;
+        false -> <<"non-SMTP">>
+    end.
+
+%% AUTH parameters are logged without the initial response.
+loggable_parameters(Verb, Parameters) ->
+    case binstr:to_upper(Verb) of
+        <<"AUTH">> -> hd(binary:split(Parameters, <<" ">>));
+        _ -> Parameters
     end.
 
 hostname(Opts) ->
@@ -3332,46 +3542,61 @@ verify_cert_hostname(BinCert, Host) ->
 
 stray_newline_test_() ->
     [
-        {"Error out by default", fun() ->
-            ?assertEqual(<<"foo">>, check_bare_crlf(<<"foo">>, <<>>, false, 0)),
-            ?assertEqual(error, check_bare_crlf(<<"foo\n">>, <<>>, false, 0)),
-            ?assertEqual(error, check_bare_crlf(<<"fo\ro\n">>, <<>>, false, 0)),
-            ?assertEqual(error, check_bare_crlf(<<"fo\ro\n\r">>, <<>>, false, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"foo\r\n">>, <<>>, false, 0)),
-            ?assertEqual(<<"foo\r">>, check_bare_crlf(<<"foo\r">>, <<>>, false, 0))
+        {"Bare newlines are found", fun() ->
+            ?assertNot(has_bare_newline(<<"foo">>, <<>>)),
+            ?assert(has_bare_newline(<<"foo\n">>, <<>>)),
+            ?assert(has_bare_newline(<<"fo\ro\n">>, <<>>)),
+            ?assert(has_bare_newline(<<"fo\ro\n\r">>, <<>>)),
+            ?assert(has_bare_newline(<<"foo\r\r\n">>, <<>>)),
+            ?assertNot(has_bare_newline(<<"foo\r\n">>, <<>>)),
+            ?assertNot(has_bare_newline(<<>>, <<"foo">>))
+        end},
+        {"A CR at the end can start a CRLF split across two reads", fun() ->
+            ?assertNot(has_bare_newline(<<"foo\r">>, <<>>)),
+            ?assertNot(has_bare_newline(<<"\r">>, <<>>))
+        end},
+        {"Leading bare LFs should check the previous packet", fun() ->
+            ?assertNot(has_bare_newline(<<"\nfoo\r\n">>, <<"bar\r">>)),
+            ?assertNot(has_bare_newline(<<"\n">>, <<"bar\r">>)),
+            ?assert(has_bare_newline(<<"\nfoo\r\n">>, <<"bar\r\n">>)),
+            ?assert(has_bare_newline(<<"\nfoo\r\n">>, <<>>))
         end},
         {"Fixing them should work", fun() ->
-            ?assertEqual(<<"foo">>, check_bare_crlf(<<"foo">>, <<>>, fix, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"foo\n">>, <<>>, fix, 0)),
-            ?assertEqual(<<"fo\r\no\r\n">>, check_bare_crlf(<<"fo\ro\n">>, <<>>, fix, 0)),
-            ?assertEqual(<<"fo\r\no\r\n\r">>, check_bare_crlf(<<"fo\ro\n\r">>, <<>>, fix, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"foo\r\n">>, <<>>, fix, 0))
+            ?assertEqual(<<"foo">>, bare_newlines(fix, <<"foo">>)),
+            ?assertEqual(<<"foo\r\n">>, bare_newlines(fix, <<"foo\n">>)),
+            ?assertEqual(<<"fo\r\no\r\n">>, bare_newlines(fix, <<"fo\ro\n">>)),
+            ?assertEqual(<<"fo\r\no\r\n\r\n">>, bare_newlines(fix, <<"fo\ro\n\r">>)),
+            ?assertEqual(<<"foo\r\n">>, bare_newlines(fix, <<"foo\r\n">>)),
+            ?assertEqual(<<"\r\nfoo\r\n">>, bare_newlines(fix, <<"\nfoo\r\n">>))
         end},
         {"Stripping them should work", fun() ->
-            ?assertEqual(<<"foo">>, check_bare_crlf(<<"foo">>, <<>>, strip, 0)),
-            ?assertEqual(<<"foo">>, check_bare_crlf(<<"fo\ro\n">>, <<>>, strip, 0)),
-            ?assertEqual(<<"foo\r">>, check_bare_crlf(<<"fo\ro\n\r">>, <<>>, strip, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"foo\r\n">>, <<>>, strip, 0))
+            ?assertEqual(<<"foo">>, bare_newlines(strip, <<"foo">>)),
+            ?assertEqual(<<"foo">>, bare_newlines(strip, <<"fo\ro\n">>)),
+            ?assertEqual(<<"foo">>, bare_newlines(strip, <<"fo\ro\n\r">>)),
+            ?assertEqual(<<"foo\r\n">>, bare_newlines(strip, <<"foo\r\n">>)),
+            ?assertEqual(<<"bar\r\nfoo\r\n">>, bare_newlines(strip, <<"bar\r\n\nfoo\r\n">>))
+        end},
+        {"An end-of-data line with bare newlines is recognised", fun() ->
+            ?assert(bare_end_of_data(<<"x\n.\n">>)),
+            ?assert(bare_end_of_data(<<"x\r.\r">>)),
+            ?assert(bare_end_of_data(<<"\r\n.\n">>)),
+            ?assert(bare_end_of_data(<<"x\n.\r\n">>)),
+            ?assertNot(bare_end_of_data(<<"\r\n.\r\n">>)),
+            ?assertNot(bare_end_of_data(<<"x\r\n.\r">>)),
+            ?assertNot(bare_end_of_data(<<"x\n.x\n">>)),
+            ?assertNot(bare_end_of_data(<<"x\r\n">>)),
+            ?assertNot(bare_end_of_data(<<>>))
+        end},
+        {"The end of the data is taken across packets", fun() ->
+            ?assertEqual(<<"oo\n.\n">>, tail_bytes([<<"\n">>, <<".">>, <<"foo\n">>], 5)),
+            ?assertEqual(<<"ab">>, tail_bytes([<<"b">>, <<"a">>], 5)),
+            ?assertEqual(<<>>, tail_bytes([], 5))
         end},
         {"Ignoring them should work", fun() ->
-            ?assertEqual(<<"foo">>, check_bare_crlf(<<"foo">>, <<>>, ignore, 0)),
-            ?assertEqual(<<"fo\ro\n">>, check_bare_crlf(<<"fo\ro\n">>, <<>>, ignore, 0)),
-            ?assertEqual(<<"fo\ro\n\r">>, check_bare_crlf(<<"fo\ro\n\r">>, <<>>, ignore, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"foo\r\n">>, <<>>, ignore, 0))
-        end},
-        {"Leading bare LFs should check the previous line", fun() ->
-            ?assertEqual(<<"\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r">>, false, 0)),
-            ?assertEqual(
-                <<"\r\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r\n">>, fix, 0)
-            ),
-            ?assertEqual(<<"\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r">>, fix, 0)),
-            ?assertEqual(<<"foo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r\n">>, strip, 0)),
-            ?assertEqual(<<"\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r">>, strip, 0)),
-            ?assertEqual(
-                <<"\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r\n">>, ignore, 0)
-            ),
-            ?assertEqual(error, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r\n">>, false, 0)),
-            ?assertEqual(<<"\nfoo\r\n">>, check_bare_crlf(<<"\nfoo\r\n">>, <<"bar\r">>, false, 0))
+            ?assertEqual(<<"foo">>, bare_newlines(ignore, <<"foo">>)),
+            ?assertEqual(<<"fo\ro\n">>, bare_newlines(ignore, <<"fo\ro\n">>)),
+            ?assertEqual(<<"fo\ro\n\r">>, bare_newlines(ignore, <<"fo\ro\n\r">>)),
+            ?assertEqual(<<"foo\r\n">>, bare_newlines(ignore, <<"foo\r\n">>))
         end}
     ].
 
