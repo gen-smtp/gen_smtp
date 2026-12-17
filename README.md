@@ -195,7 +195,7 @@ gen_smtp_server:start(
                        {callbackoptions, [{parse, true}]}]}]).
 ```
 
-This configures the session to fix bare newlines (other options are `strip`, `ignore` and `false`: `false` rejects emails with bare newlines, `ignore` passes them through unmodified and `strip` removes them) and tells the callback module to run the MIME decoder on the email once its been received. The example callback module also supports the following options: `relay` - whether to relay email on, `auth` - whether to do SMTP authentication and `parse` - whether to invoke the MIME parser. The example callback module is included mainly as an example and are not intended for serious usage. You could easily create your own callback options.
+This configures the session to fix bare newlines (other options are `strip`, `ignore` and `false`: `false` rejects emails with bare newlines, `ignore` passes them through unmodified and `strip` removes them; `fix` and `strip` change the message once it has been read, and only `<CRLF>.<CRLF>` as received ends a message, so a client that ends its message with `<LF>.<LF>` is not understood: once it goes quiet after that line, the message is rejected with `451 Message must end with <CRLF>.<CRLF>` and the connection closed, in every mode, `ignore` included; see `data_stall_timeout` below) and tells the callback module to run the MIME decoder on the email once its been received. The example callback module also supports the following options: `relay` - whether to relay email on, `auth` - whether to do SMTP authentication and `parse` - whether to invoke the MIME parser. The example callback module is included mainly as an example and are not intended for serious usage. You could easily create your own callback options.
 In general, following options can be specified `gen_smtp_server:options()`:
 
 * `{domain, string()}` - is used as server hostname (it's placed to SMTP server banner and HELO/EHLO response), default - guess from machine hostname
@@ -209,6 +209,13 @@ In general, following options can be specified `gen_smtp_server:options()`:
 Session options are:
 
 * `{allow_bare_newlines, false | ignore | fix | strip}` - see above
+* `{data_stall_timeout, timeout()}` - how long, in milliseconds, a client may
+  stay quiet in a message that cannot end before the session replies and closes
+  the connection with `421`. That is after the message has been rejected
+  (`451 Bare newline detected`, `552 Message too large`: the session discards
+  the rest of the message and waits for its `<CRLF>.<CRLF>`), and, a second
+  after the data so far ends with a dot line among bare newlines, such as
+  `<LF>.<LF>` (`451 Message must end with <CRLF>.<CRLF>`). Default: `5000`.
 * `{hostname, inet:hostname()}` - which hostname server should send in response
   to `HELO` / `EHLO` commands. Default: `inet:gethostname()`.
 * `{tls_options, [ssl:server_option()]}` - options to pass to `ssl:handshake/3`
@@ -237,6 +244,14 @@ to handle the `LHLO` command as defined in [RFC2033](https://tools.ietf.org/html
 due to their similarities. Although not used, the implementation of `handle_HELO` is still
 mandatory for the general `gen_smtp_server_session` behaviour (you can simply
 return a 500 error, e.g. `{error, "500 LMTP server, not SMTP"}`).
+
+The session advertises `PIPELINING` ([RFC 2920](https://tools.ietf.org/html/rfc2920)):
+commands a client sends together, including ones sent in the same packet as the
+`.` that ends a message, are each answered in order. `DATA` must be the last
+command of a group, so a compliant client waits for the `354` before it sends the
+message. If a client sends the message right behind a pipelined `DATA` anyway, the
+session reads it as the message (never as commands); some servers instead treat
+such early data as a spam signal (Postfix: `reject_unauth_pipelining`).
 
 ## Dependency on iconv
 
